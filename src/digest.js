@@ -58,10 +58,17 @@ export async function sendDailyDigest(env, { tg, getChannels, getSetting, setSet
     "",
   ];
 
+  const tutorialUrl = await getSetting(env, "tutorial_url");
+  const footerLines = [`🔔 <i>Stay joined for daily 7:00 PM upload updates!</i>`];
+  if (tutorialUrl) {
+    footerLines.push(`<blockquote>🎬 <a href="${tutorialUrl}"><b>How to Download (Tutorial) ↗</b></a></blockquote>`);
+  }
+  const footerText = footerLines.join("\n");
+
   // 5. Build each Movie/Series entry with Qualities + Audio Languages + Quote Pill Link
   let count = 0;
+  let currentLen = lines.join("\n").length;
   for (const b of batches) {
-    count++;
     const isSeries = String(b.group_key || "").replace(/^test_/, "").startsWith("series:");
     const icon = isSeries ? "📺" : "🎬";
 
@@ -83,24 +90,30 @@ export async function sendDailyDigest(env, { tg, getChannels, getSetting, setSet
     const qualTag = quals.length ? ` (${quals.join(" | ")})` : "";
     const langLine = langs.length ? `\n🔊 <i>${esc(langs.join(" + "))}</i>` : "";
 
-    const botUrl = makeDeepLink
-      ? await makeDeepLink(env, `b${b.batch_id}`)
-      : `https://t.me/${username}?start=b${b.batch_id}`;
+    const botUrl = (makeDeepLink && (await makeDeepLink(env, `b${b.batch_id}`)))
+      || `https://t.me/${username}?start=b${b.batch_id}`;
 
     const btnLabel = isSeries && items.length > 1
       ? `📥 All ${items.length} Episodes ↗`
       : `📥 Get File ↗`;
 
-    lines.push(`<b>${count}. ${icon} ${esc(cleanTitle)}</b><i>${esc(qualTag)}</i>${langLine}`);
-    lines.push(`<blockquote>👉 <a href="${botUrl}"><b>${btnLabel}</b></a></blockquote>\n`);
+    const entryLines = [
+      `<b>${count + 1}. ${icon} ${esc(cleanTitle)}</b><i>${esc(qualTag)}</i>${langLine}`,
+      `<blockquote>👉 <a href="${botUrl}"><b>${btnLabel}</b></a></blockquote>\n`,
+    ];
+    const entryLen = entryLines.join("\n").length + 1;
+    if (count > 0 && currentLen + entryLen + footerText.length + 50 > 4096) {
+      lines.push(`<i>...and ${batches.length - count} more upload(s)!</i>\n`);
+      break;
+    }
+
+    count++;
+    lines.push(...entryLines);
+    currentLen += entryLen;
   }
 
   // 6. Bottom "How to Download" Blockquote Pill
-  const tutorialUrl = await getSetting(env, "tutorial_url");
-  lines.push(`🔔 <i>Stay joined for daily 7:00 PM upload updates!</i>`);
-  if (tutorialUrl) {
-    lines.push(`<blockquote>🎬 <a href="${tutorialUrl}"><b>How to Download (Tutorial) ↗</b></a></blockquote>`);
-  }
+  lines.push(footerText);
 
   const text = lines.join("\n");
   const cover = await getSetting(env, "cover_lecture");

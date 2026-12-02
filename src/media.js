@@ -1,7 +1,7 @@
 // src/media.js - Filename Parser, TMDb/OMDb & Channel Auto-Poster
 import {
   tg, esc, ensureExtraTables, getChannels, getSetting, saveFile,
-  formatSize, makeDeepLink, shortenUrl
+  formatSize, makeDeepLink, shortlinkReady, shortenUrlDetailed, alertOwner
 } from "./core.js";
 import { resolveTargetChannels } from "./testmode.js";
 
@@ -242,7 +242,28 @@ async function buildChannelPostView(env, meta, info, items, showMediaInfo, sampl
 
   if (meta && meta.plot) lines.push(`\n📝 <i>${esc(meta.plot)}</i>`);
 
-  lines.push("", `⬇️ <b>Tap below to download directly in browser:</b>`);
+  let finalDl = null;
+  let shortDl = null;
+  if (batchId) {
+    const dLink = await makeDeepLink(env, `b${batchId}`);
+    if (dLink) {
+      if (await shortlinkReady(env)) {
+        const res = await shortenUrlDetailed(env, dLink);
+        shortDl = res.url;
+        if (!shortDl) {
+          await alertOwner(env, "shortlink_post", `Channel post shortlink failed: ${res.error || "unknown error"}`);
+        }
+      }
+      finalDl = shortDl || dLink;
+    }
+  }
+
+  lines.push(
+    "",
+    shortDl
+      ? `⬇️ <b>Tap below to download directly in browser:</b>`
+      : `⬇️ <b>Tap below to view all files & download:</b>`
+  );
 
   const buttons = [];
   const sampleChannelUrl = await getSetting(env, "sample_url");
@@ -250,17 +271,11 @@ async function buildChannelPostView(env, meta, info, items, showMediaInfo, sampl
     buttons.push([{ text: "🎬 Watch Sample Video", url: sampleChannelUrl }]);
   } else if (sampleRowId) {
     const sampleLink = await makeDeepLink(env, `f${sampleRowId}`);
-    buttons.push([{ text: "🎬 Watch Sample Video", url: sampleLink }]);
+    if (sampleLink) buttons.push([{ text: "🎬 Watch Sample Video", url: sampleLink }]);
   }
 
-  if (batchId) {
-    const dLink = await makeDeepLink(env, `b${batchId}`);
+  if (batchId && finalDl) {
     const countLabel = items.length > 1 ? ` (${items.length} Files)` : "";
-    
-    // AUTOMATICALLY SHORTEN SO CLICKING OPENS DIRECTLY IN BROWSER
-    const shortDl = await shortenUrl(env, dLink);
-    const finalDl = shortDl || dLink;
-
     buttons.push([{ text: `📥 Download Now${countLabel}`, url: finalDl }]);
   }
 
@@ -322,6 +337,7 @@ export async function handleChannelPost(post, env) {
     const targetChat = targets[0].chat_id;
     const cover = await getSetting(env, "cover_pdf");
     const link = await makeDeepLink(env, `f${rowId}`);
+    if (!link) return;
     const caption = `📄 <b>${esc(title)}</b>\n📦 <b>Size:</b> ${formatSize(info.file.file_size)}`;
     const markup = { inline_keyboard: [[{ text: "📥 Download PDF", url: link }]] };
 

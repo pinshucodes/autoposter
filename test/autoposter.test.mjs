@@ -1,0 +1,613 @@
+import { describe, it, beforeEach, afterEach } from "node:test";
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
+
+import worker from "../src/index.js";
+import {
+  setAppOrigin,
+  setSetting,
+  getSetting,
+  addChannel,
+  shortenUrl,
+  shortenUrlDetailed,
+  normalizeShortlinkDomain,
+  normalizeShortlinkKey,
+  shortlinkReady,
+  isVerifiedLast6Hours,
+  isVerifiedForTarget,
+  MIN_VERIFY_SECONDS,
+} from "../src/core.js";
+import { sendDailyDigest } from "../src/digest.js";
+import { tg, getChannels, makeDeepLink } from "../src/core.js";
+
+function createTestDB() {
+  const raw = new DatabaseSync(":memory:");
+  raw.exec(`
+    CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT);
+    CREATE TABLE channels (role TEXT, chat_id TEXT, title TEXT, link TEXT, PRIMARY KEY (role, chat_id));
+    CREATE TABLE state (user_id TEXT PRIMARY KEY, action TEXT);
+    CREATE TABLE files (id INTEGER PRIMARY KEY AUTOINCREMENT, file_id TEXT, file_unique_id TEXT UNIQUE, kind TEXT, send_as TEXT, title TEXT, size INTEGER);
+    CREATE TABLE tokens (token TEXT PRIMARY KEY, user_id TEXT, file_row_id INTEGER, created INTEGER);
+    CREATE TABLE users (user_id TEXT PRIMARY KEY, first_name TEXT, joined_day TEXT, last_seen INTEGER, banned INTEGER DEFAULT 0, active INTEGER DEFAULT 1);
+    CREATE TABLE rate (user_id TEXT PRIMARY KEY, window_start INTEGER, count INTEGER);
+    CREATE TABLE subscriptions (user_id TEXT PRIMARY KEY, expires_at INTEGER, plan TEXT);
+    CREATE TABLE payments (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id TEXT, plan TEXT, amount INTEGER, status TEXT, method TEXT, utr TEXT UNIQUE, created INTEGER, decided INTEGER);
+    CREATE TABLE broadcasts (id INTEGER PRIMARY KEY AUTOINCREMENT, from_chat TEXT, message_id INTEGER, owner_chat TEXT, total INTEGER, last_rowid INTEGER DEFAULT 0, sent INTEGER DEFAULT 0, failed INTEGER DEFAULT 0, locked_until INTEGER DEFAULT 0, status TEXT DEFAULT 'running');
+    CREATE TABLE deletions (id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id TEXT, message_id INTEGER, delete_at INTEGER, attempts INTEGER DEFAULT 0);
+    CREATE TABLE verifications (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id TEXT, file_row_id INTEGER, day TEXT);
+    CREATE TABLE downloads (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id TEXT, file_row_id INTEGER, day TEXT);
+  `);
+
+  class Stmt {
+    constructor(sql) {
+      this.sql = sql;
+      this.params = [];
+    }
+    bind(...args) {
+      this.params = args;
+      return this;
+    }
+    async first() {
+      const s = raw.prepare(this.sql);
+      const row = s.get(...this.params);
+      return row === undefined ? null : { ...row };
+    }
+    async all() {
+      const s = raw.prepare(this.sql);
+      const rows = s.all(...this.params).map((r) => ({ ...r }));
+      return { results: rows };
+    }
+    async run() {
+      const s = raw.prepare(this.sql);
+      const res = s.run(...this.params);
+      return { meta: { changes: Number(res.changes), last_row_id: Number(res.lastInsertRowid) } };
+    }
+  }
+
+  return {
+    raw,
+    prepare(sql) {
+      return new Stmt(sql);
+    },
+    async batch(stmts) {
+      const out = [];
+      for (const st of stmts) out.push(await st.run());
+      return out;
+    },
+  };
+}
+
+function makeInitData(botToken, userObj, authDate = Math.floor(Date.now() / 1000)) {
+  const params = new URLSearchParams();
+  params.set("auth_date", String(authDate));
+  params.set("query_id", "AAHdF6IQAAAAAN0XohDhrOrc");
+  params.set("user", JSON.stringify(userObj));
+  const check = [...params.entries()].map(([k, v]) => `${k}=${v}`).sort().join("\n");
+  const secret = crypto.createHmac("sha256", "WebAppData").update(botToken).digest();
+  const hash = crypto.createHmac("sha256", secret).update(check).digest("hex");
+  params.set("hash", hash);
+  return params.toString();
+}
+
+describe("autoposter shortener & core flows", () => {
+  const realFetch = globalThis.fetch;
+  let db;
+  let env;
+  let tgCalls;
+  let fetchHandler;
+
+  beforeEach(() => {
+    db = createTestDB();
+    tgCalls = [];
+    env = {
+      DB: db,
+      BOT_TOKEN: "123456:TEST_BOT_TOKEN",
+      OWNER_ID: "999000",
+    };
+    setAppOrigin(null);
+
+    fetchHandler = async () => new Response("Not mocked", { status: 500 });
+
+    globalThis.fetch = async (input, init = {}) => {
+      const url = typeof input === "string" ? input : input.url;
+      if (url.startsWith("https://api.telegram.org/bot")) {
+        const method = url.split("/").pop();
+        const body = init.body ? JSON.parse(init.body) : {};
+        tgCalls.push({ method, body });
+        if (method === "getMe") {
+          return Response.json({ ok: true, result: { id: 111, username: "MyTestAutoBot" } });
+        }
+        if (method === "getChatMember") {
+          return Response.json({ ok: true, result: { status: "member" } });
+        }
+        if (method === "sendMessage" || method === "sendPhoto" || method === "sendVideo" || method === "sendDocument") {
+          return Response.json({ ok: true, result: { message_id: 100 + tgCalls.length, photo: [{ file_id: "photo_1" }] } });
+        }
+        return Response.json({ ok: true, result: true });
+      }
+      return fetchHandler(url, init);
+    };
+  });
+
+  afterEach(() => {
+    globalThis.fetch = realFetch;
+  });
+
+  it("normalizes shortlink domains and API keys robustly", () => {
+    assert.equal(normalizeShortlinkDomain("https://WWW.LinkMorph.in/api?x=1"), "linkmorph.in");
+    assert.equal(normalizeShortlinkDomain("https://shortxlinks.in/member/tools"), "shortxlinks.in");
+    assert.equal(normalizeShortlinkDomain("  'http://127.0.0.1:8787/'  "), "127.0.0.1:8787");
+
+    assert.equal(normalizeShortlinkKey("lm_api_123_abc"), "lm_api_123_abc");
+    assert.equal(normalizeShortlinkKey("Bearer lm_api_123_abc"), "lm_api_123_abc");
+    assert.equal(normalizeShortlinkKey("Authorization: Bearer lm_api_123_abc"), "lm_api_123_abc");
+    assert.equal(normalizeShortlinkKey("api=my_sx_token_99"), "my_sx_token_99");
+    assert.equal(normalizeShortlinkKey("api_key: lm_api_123_abc"), "lm_api_123_abc");
+    assert.equal(
+      normalizeShortlinkKey("https://linkmorph.in/api?api=lm_api_987_xyz&url=https://example.com"),
+      "lm_api_987_xyz"
+    );
+    assert.equal(
+      normalizeShortlinkKey("https://shortxlinks.com/api?api=sxl_tok_55&url="),
+      "sxl_tok_55"
+    );
+    assert.equal(normalizeShortlinkKey("abc123=="), "abc123==");
+  });
+
+  it("handles LinkMorph /api, /api/v1/quick-shorten, /api/v1/links/batch, and nested {link:{short_url}}", async () => {
+    await setSetting(env, "shortlink_domain", "www.linkmorph.in");
+    await setSetting(env, "shortlink_key", "Bearer lm_api_0000_secret");
+
+    // 1. LinkMorph 1-step GET /api
+    const hits = [];
+    fetchHandler = async (url, init) => {
+      hits.push({ url, method: init.method || "GET", headers: init.headers });
+      if (url.startsWith("https://linkmorph.in/api?")) {
+        return Response.json({ status: "success", short_url: "https://linkmorph.in/ab12", shortenedUrl: "https://linkmorph.in/ab12" });
+      }
+      return new Response("404", { status: 404 });
+    };
+    assert.equal(await shortenUrl(env, "https://t.me/MyTestAutoBot?start=v_123"), "https://linkmorph.in/ab12");
+    assert.ok(hits[0].url.includes("api=lm_api_0000_secret"));
+
+    // 2. Fallback to /api/v1/quick-shorten GET if /api returns 404
+    fetchHandler = async (url) => {
+      if (url.startsWith("https://linkmorph.in/api?")) return new Response("Not found", { status: 404 });
+      if (url.startsWith("https://linkmorph.in/api/v1/quick-shorten?")) {
+        return Response.json({ status: "success", short_url: "http://linkmorph.in/qs88" });
+      }
+      return new Response("404", { status: 404 });
+    };
+    assert.equal(await shortenUrl(env, "https://t.me/MyTestAutoBot?start=v_123"), "https://linkmorph.in/qs88");
+
+    // 3. Fallback to POST /api/v1/links/batch and nested { link: { short_url } }
+    fetchHandler = async (url, init) => {
+      if (url.includes("/api/v1/links/batch") && init.method === "POST") {
+        assert.equal(init.headers.Authorization, "Bearer lm_api_0000_secret");
+        return Response.json({ links: [{ id: "1", link: { short_url: "https://linkmorph.in/batch99" } }] });
+      }
+      return Response.json({ status: "error", message: "Method unavailable" }, { status: 401 });
+    };
+    assert.equal(await shortenUrl(env, "https://t.me/MyTestAutoBot?start=v_123"), "https://linkmorph.in/batch99");
+
+    // 4. Never return original longUrl when { url: longUrl, alias: "slug1" } is returned
+    const orig = "https://t.me/MyTestAutoBot?start=v_123";
+    fetchHandler = async (url) => {
+      if (url.startsWith("https://linkmorph.in/api?")) {
+        return Response.json({ links: [{ url: orig, alias: "slug1" }] });
+      }
+      return new Response("404", { status: 404 });
+    };
+    assert.equal(await shortenUrl(env, orig), "https://linkmorph.in/slug1");
+  });
+
+  it("handles ShortXLinks / ShortXURL / Oxiana APIs and rejects false-positive error strings", async () => {
+    await setSetting(env, "shortlink_domain", "shortxlinks.in");
+    await setSetting(env, "shortlink_key", "sxl_token_xyz");
+
+    // 1. Standard ShortXLinks GET /api
+    fetchHandler = async (url) => {
+      if (url.startsWith("https://shortxlinks.in/api?")) {
+        return Response.json({ status: "success", shortenedUrl: "https://shortxlinks.com/sX99" });
+      }
+      return new Response("404", { status: 404 });
+    };
+    assert.equal(await shortenUrl(env, "https://t.me/MyTestAutoBot?start=b1"), "https://shortxlinks.com/sX99");
+
+    // 2. Oxiana /api/v1/shorten when /api returns 404
+    await setSetting(env, "shortlink_domain", "oxiana.io");
+    fetchHandler = async (url) => {
+      if (url.startsWith("https://oxiana.io/api?")) return new Response("Not found", { status: 404 });
+      if (url.startsWith("https://oxiana.io/api/v1/shorten?")) {
+        return Response.json({ status: "success", shortenedUrl: "https://oxiana.io/ox123", code: "ox123", brand: "shortxlinks" });
+      }
+      return new Response("404", { status: 404 });
+    };
+    assert.equal(await shortenUrl(env, "https://t.me/MyTestAutoBot?start=b1"), "https://oxiana.io/ox123");
+
+    // 3. Structured API error preserved instead of overwritten by 404 fallback
+    await setSetting(env, "shortlink_domain", "shortxlinks.in");
+    fetchHandler = async (url) => {
+      if (url.startsWith("https://shortxlinks.in/api?")) {
+        return Response.json({ status: "error", message: "Invalid API token", shortenedUrl: "" });
+      }
+      return new Response("404", { status: 404 });
+    };
+    const errRes = await shortenUrlDetailed(env, "https://t.me/MyTestAutoBot?start=b1");
+    assert.equal(errRes.url, null);
+    assert.equal(errRes.error, "Invalid API token");
+
+    // 4. Plain-text 200 error words must NOT become fake URLs
+    fetchHandler = async () => new Response("Unauthorized", { status: 200 });
+    const badPlain = await shortenUrlDetailed(env, "https://t.me/MyTestAutoBot?start=b1");
+    assert.equal(badPlain.url, null);
+
+    // 5. Plain-text full URL IS accepted
+    fetchHandler = async (url) => {
+      if (url.startsWith("https://shortxlinks.in/api?")) {
+        return new Response("https://shortxlinks.com/plain123", { status: 200 });
+      }
+      return new Response("404", { status: 404 });
+    };
+    assert.equal(await shortenUrl(env, "https://t.me/MyTestAutoBot?start=b1"), "https://shortxlinks.com/plain123");
+  });
+
+  it("configures shortlink via owner /settings, auto-enables on first success, and gates media posts", async () => {
+    // Owner starts domain setup
+    await worker.fetch(new Request("https://bot.example.workers.dev/", {
+      method: "POST",
+      body: JSON.stringify({
+        callback_query: {
+          id: "cq1",
+          from: { id: 999000, first_name: "Owner" },
+          message: { chat: { id: 999000, type: "private" }, message_id: 10 },
+          data: "sl:domain",
+        },
+      }),
+    }), env);
+
+    // Owner sends domain with https:// and path
+    await worker.fetch(new Request("https://bot.example.workers.dev/", {
+      method: "POST",
+      body: JSON.stringify({
+        message: {
+          message_id: 11,
+          chat: { id: 999000, type: "private" },
+          from: { id: 999000, first_name: "Owner" },
+          text: "https://linkmorph.in/",
+        },
+      }),
+    }), env);
+    assert.equal(await getSetting(env, "shortlink_domain"), "linkmorph.in");
+
+    // Owner starts API key setup
+    await worker.fetch(new Request("https://bot.example.workers.dev/", {
+      method: "POST",
+      body: JSON.stringify({
+        callback_query: {
+          id: "cq2",
+          from: { id: 999000, first_name: "Owner" },
+          message: { chat: { id: 999000, type: "private" }, message_id: 12 },
+          data: "sl:key",
+        },
+      }),
+    }), env);
+
+    fetchHandler = async (url) => {
+      if (url.startsWith("https://linkmorph.in/api?")) {
+        return Response.json({ status: "success", shortenedUrl: "https://linkmorph.in/testok" });
+      }
+      return new Response("404", { status: 404 });
+    };
+
+    await worker.fetch(new Request("https://bot.example.workers.dev/", {
+      method: "POST",
+      body: JSON.stringify({
+        message: {
+          message_id: 13,
+          chat: { id: 999000, type: "private" },
+          from: { id: 999000, first_name: "Owner" },
+          text: "Bearer lm_api_live_key_1234",
+        },
+      }),
+    }), env);
+
+    assert.equal(await getSetting(env, "shortlink_key"), "lm_api_live_key_1234");
+    assert.equal(await shortlinkReady(env), true);
+    const lastMsg = tgCalls.filter((c) => c.method === "sendMessage").pop();
+    assert.match(lastMsg.body.text, /Test shortlink worked/);
+
+    // Configure source and movies channels, test channel post shortening ON vs OFF
+    await addChannel(env, "source", "-1001001", "Source", null);
+    await addChannel(env, "lectures", "-1002002", "Movies", null);
+
+    fetchHandler = async (url) => {
+      if (url.startsWith("https://linkmorph.in/api?")) {
+        return Response.json({ status: "success", short_url: "https://linkmorph.in/dl1" });
+      }
+      return new Response("404", { status: 404 });
+    };
+
+    await worker.fetch(new Request("https://bot.example.workers.dev/", {
+      method: "POST",
+      body: JSON.stringify({
+        channel_post: {
+          message_id: 50,
+          chat: { id: -1001001, type: "channel" },
+          sender_chat: { id: -1001001, type: "channel" },
+          document: {
+            file_id: "file_id_1",
+            file_unique_id: "uniq_1",
+            file_name: "Inception.2010.1080p.WEB-DL.Hindi.mkv",
+            mime_type: "video/x-matroska",
+            file_size: 1500000000,
+          },
+        },
+      }),
+    }), env);
+
+    const post1 = tgCalls.filter((c) => c.method === "sendMessage" && String(c.body.chat_id) === "-1002002").pop();
+    assert.equal(post1.body.reply_markup.inline_keyboard[0][0].url, "https://linkmorph.in/dl1");
+
+    // Turn shortlink OFF -> media post must NOT shorten
+    await setSetting(env, "shortlink_enabled", "0");
+    await worker.fetch(new Request("https://bot.example.workers.dev/", {
+      method: "POST",
+      body: JSON.stringify({
+        channel_post: {
+          message_id: 51,
+          chat: { id: -1001001, type: "channel" },
+          sender_chat: { id: -1001001, type: "channel" },
+          document: {
+            file_id: "file_id_2",
+            file_unique_id: "uniq_2",
+            file_name: "Interstellar.2014.1080p.WEB-DL.mkv",
+            mime_type: "video/x-matroska",
+            file_size: 1500000000,
+          },
+        },
+      }),
+    }), env);
+
+    const post2 = tgCalls.filter((c) => c.method === "sendMessage" && String(c.body.chat_id) === "-1002002").pop();
+    assert.match(post2.body.reply_markup.inline_keyboard[0][0].url, /^https:\/\/bot\.example\.workers\.dev\/get\/b\d+$/);
+  });
+
+  it("verifies Mini App flow, bypass protection, 6-hour pass vs per-movie mode with ForceSub", async () => {
+    await setSetting(env, "shortlink_enabled", "1");
+    await setSetting(env, "shortlink_domain", "shortxlinks.in");
+    await setSetting(env, "shortlink_key", "sx_live_key");
+    await setSetting(env, "vpass_enabled", "0"); // Verify every movie mode!
+    await addChannel(env, "forcesub", "-1003003", "Backup", "https://t.me/backup");
+
+    // Insert 2 files
+    await db.prepare("INSERT INTO files (file_id, file_unique_id, kind, send_as, title, size) VALUES (?, ?, 'lecture', 'document', ?, 1000)")
+      .bind("fid1", "uq1", "Movie One").run();
+    await db.prepare("INSERT INTO files (file_id, file_unique_id, kind, send_as, title, size) VALUES (?, ?, 'lecture', 'document', ?, 1000)")
+      .bind("fid2", "uq2", "Movie Two").run();
+
+    // User 555111 requests file 1
+    await worker.fetch(new Request("https://bot.example.workers.dev/", {
+      method: "POST",
+      body: JSON.stringify({
+        message: {
+          message_id: 200,
+          chat: { id: 555111, type: "private" },
+          from: { id: 555111, first_name: "Alice" },
+          text: "/start f1",
+        },
+      }),
+    }), env);
+
+    const verifyPrompt = tgCalls.filter((c) => c.method === "sendMessage" && c.body.chat_id === 555111).pop();
+    const webAppUrl = verifyPrompt.body.reply_markup.inline_keyboard[0][0].web_app.url;
+    const token = new URL(webAppUrl).searchParams.get("t");
+    assert.ok(token);
+
+    // Call /api/verify-link inside Mini App
+    fetchHandler = async (url) => {
+      if (url.startsWith("https://shortxlinks.in/api?")) {
+        return Response.json({ status: "success", shortenedUrl: "https://shortxlinks.com/vlink1" });
+      }
+      return new Response("404", { status: 404 });
+    };
+    const initData = makeInitData(env.BOT_TOKEN, { id: 555111, first_name: "Alice" });
+    const apiRes = await worker.fetch(new Request("https://bot.example.workers.dev/api/verify-link", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Init-Data": initData },
+      body: JSON.stringify({ token }),
+    }), env);
+    assert.equal(apiRes.status, 200);
+    const apiJson = await apiRes.json();
+    assert.equal(apiJson.url, "https://shortxlinks.com/vlink1");
+
+    // Attempting immediate bypass (< MIN_VERIFY_SECONDS) fails without consuming token
+    await worker.fetch(new Request("https://bot.example.workers.dev/", {
+      method: "POST",
+      body: JSON.stringify({
+        message: {
+          message_id: 201,
+          chat: { id: 555111, type: "private" },
+          from: { id: 555111, first_name: "Alice" },
+          text: `/start v_${token}`,
+        },
+      }),
+    }), env);
+    assert.match(tgCalls.pop().body.text, /Bypass detected/);
+
+    // Age token past MIN_VERIFY_SECONDS and redeem; ForceSub says user has NOT joined yet ("left")
+    await db.prepare("UPDATE tokens SET created = ? WHERE token = ?").bind(Date.now() - (MIN_VERIFY_SECONDS + 2) * 1000, token).run();
+    const realTgFetch = globalThis.fetch;
+    let joinedForceSub = false;
+    globalThis.fetch = async (input, init = {}) => {
+      const url = typeof input === "string" ? input : input.url;
+      if (url.endsWith("/getChatMember")) {
+        tgCalls.push({ method: "getChatMember", body: JSON.parse(init.body) });
+        return Response.json({ ok: true, result: { status: joinedForceSub ? "member" : "left" } });
+      }
+      return realTgFetch(input, init);
+    };
+
+    await worker.fetch(new Request("https://bot.example.workers.dev/", {
+      method: "POST",
+      body: JSON.stringify({
+        message: {
+          message_id: 202,
+          chat: { id: 555111, type: "private" },
+          from: { id: 555111, first_name: "Alice" },
+          text: `/start v_${token}`,
+        },
+      }),
+    }), env);
+
+    // Should prompt ForceSub "Try Again / Get File" (chk:1)
+    const fsMsg = tgCalls.filter((c) => c.method === "sendMessage" && c.body.chat_id === 555111).pop();
+    assert.equal(fsMsg.body.reply_markup.inline_keyboard[1][0].callback_data, "chk:1");
+
+    // Even in vpass=0 mode, targeted ForceSub grace works for file 1, NOT for file 2!
+    assert.equal(await isVerifiedLast6Hours(env, "555111"), false);
+    assert.equal(await isVerifiedForTarget(env, "555111", 1), true);
+    assert.equal(await isVerifiedForTarget(env, "555111", 2), false);
+
+    // Now user joins ForceSub and taps chk:1 -> receives Movie One without re-verifying!
+    joinedForceSub = true;
+    await worker.fetch(new Request("https://bot.example.workers.dev/", {
+      method: "POST",
+      body: JSON.stringify({
+        callback_query: {
+          id: "cq_chk",
+          from: { id: 555111, first_name: "Alice" },
+          message: { chat: { id: 555111, type: "private" }, message_id: 203 },
+          data: "chk:1",
+        },
+      }),
+    }), env);
+
+    const docSent = tgCalls.find((c) => c.method === "sendDocument" && c.body.chat_id === 555111);
+    assert.ok(docSent);
+    assert.equal(docSent.body.document, "fid1");
+
+    // Requesting file 2 immediately must require a fresh verification because vpass_enabled = "0"!
+    const beforeVerifyCount = tgCalls.filter((c) => c.method === "sendMessage" && /Verification Required/.test(c.body.text || "")).length;
+    await worker.fetch(new Request("https://bot.example.workers.dev/", {
+      method: "POST",
+      body: JSON.stringify({
+        message: {
+          message_id: 204,
+          chat: { id: 555111, type: "private" },
+          from: { id: 555111, first_name: "Alice" },
+          text: "/start f2",
+        },
+      }),
+    }), env);
+    const afterVerifyCount = tgCalls.filter((c) => c.method === "sendMessage" && /Verification Required/.test(c.body.text || "")).length;
+    assert.equal(afterVerifyCount, beforeVerifyCount + 1);
+  });
+
+  it("caps daily digest length cleanly under Telegram 4096 chars and preserves persisted app_origin", async () => {
+    await setSetting(env, "app_origin", "https://persisted.example.workers.dev");
+    await addChannel(env, "forcesub", "-100999", "Updates", "https://t.me/updates");
+    await db.prepare("CREATE TABLE IF NOT EXISTS batches (batch_id INTEGER PRIMARY KEY AUTOINCREMENT, group_key TEXT, quality TEXT, title TEXT, items_json TEXT, updated INTEGER)").run();
+
+    for (let i = 1; i <= 30; i++) {
+      await db.prepare("INSERT INTO batches (group_key, quality, title, items_json, updated) VALUES (?, 'ALL', ?, ?, ?)")
+        .bind(
+          `movie:very_long_movie_title_${i}:2026`,
+          `A Very Long Movie Title Number ${i} Extended Edition Part ${i} With Extra Words`,
+          JSON.stringify([{ rowId: i, quality: "1080p", audioLangs: ["Hindi", "English", "Tamil", "Telugu"] }]),
+          Date.now()
+        ).run();
+    }
+
+    const res = await sendDailyDigest(env, { tg, getChannels, getSetting, setSetting, makeDeepLink });
+    assert.equal(res.ok, true);
+    const sent = tgCalls.find((c) => c.method === "sendMessage" && String(c.body.chat_id) === "-100999");
+    assert.ok(sent);
+    assert.ok(sent.body.text.length <= 4096, `Digest length ${sent.body.text.length} exceeded 4096`);
+    assert.ok(sent.body.text.includes("https://persisted.example.workers.dev/get/b"));
+  });
+
+  it("blocks non-owners from admin callbacks", async () => {
+    await setSetting(env, "shortlink_domain", "linkmorph.in");
+    await worker.fetch(new Request("https://bot.example.workers.dev/", {
+      method: "POST",
+      body: JSON.stringify({
+        callback_query: {
+          id: "cq_unauth",
+          from: { id: 12345, first_name: "Intruder" },
+          message: { chat: { id: 12345, type: "private" }, message_id: 1 },
+          data: "sl:toggle",
+        },
+      }),
+    }), env);
+    const ans = tgCalls.find((c) => c.method === "answerCallbackQuery" && c.body.callback_query_id === "cq_unauth");
+    assert.ok(ans);
+    assert.equal(ans.body.show_alert, true);
+    assert.equal(await getSetting(env, "shortlink_enabled"), null);
+  });
+
+  it("handles edge cases: error objects with dummy shortenedUrl, !APP_ORIGIN failure safety, /status diagnostics, and legacy rm:", async () => {
+    // 1. Error object containing a non-empty shortenedUrl or object error must still return null
+    await setSetting(env, "shortlink_domain", "shortxlinks.in");
+    await setSetting(env, "shortlink_key", "bad_key");
+    fetchHandler = async () => Response.json({
+      status: "error",
+      error: { message: "Token revoked" },
+      shortenedUrl: "https://shortxlinks.com/error",
+    });
+    const rErr = await shortenUrlDetailed(env, "https://t.me/MyTestAutoBot?start=f1");
+    assert.equal(rErr.url, null);
+    assert.equal(rErr.error, "Token revoked");
+
+    // 2. When shortlink fails and !APP_ORIGIN (non-https origin), sendVerifyLink must NOT send unshortened bypass link
+    await setSetting(env, "shortlink_enabled", "1");
+    await db.prepare("INSERT INTO files (file_id, file_unique_id, kind, send_as, title, size) VALUES (?, ?, 'lecture', 'document', ?, 1000)")
+      .bind("fid_bypass_check", "uq_bypass", "Test Movie").run();
+    await worker.fetch(new Request("http://127.0.0.1:8787/", {
+      method: "POST",
+      body: JSON.stringify({
+        message: {
+          message_id: 300,
+          chat: { id: 777001, type: "private" },
+          from: { id: 777001, first_name: "Bob" },
+          text: "/start f1",
+        },
+      }),
+    }), env);
+    const bobMsg = tgCalls.filter((c) => c.method === "sendMessage" && c.body.chat_id === 777001).pop();
+    assert.match(bobMsg.body.text, /temporarily busy/);
+    assert.equal(bobMsg.body.reply_markup, undefined);
+
+    // 3. Owner /status reports detailed shortlink error
+    await worker.fetch(new Request("https://bot.example.workers.dev/", {
+      method: "POST",
+      body: JSON.stringify({
+        message: {
+          message_id: 301,
+          chat: { id: 999000, type: "private" },
+          from: { id: 999000, first_name: "Owner" },
+          text: "/status",
+        },
+      }),
+    }), env);
+    const statusMsg = tgCalls.filter((c) => c.method === "sendMessage" && c.body.chat_id === 999000).pop();
+    assert.match(statusMsg.body.text, /Shortlink: NOT working \(Token revoked\)/);
+
+    // 4. Legacy 3-part rm:role:chatId callback removes negative channel ID cleanly
+    await addChannel(env, "source", "-100888777", "Legacy Source", null);
+    await worker.fetch(new Request("https://bot.example.workers.dev/", {
+      method: "POST",
+      body: JSON.stringify({
+        callback_query: {
+          id: "cq_rm_legacy",
+          from: { id: 999000, first_name: "Owner" },
+          message: { chat: { id: 999000, type: "private" }, message_id: 302 },
+          data: "rm:source:-100888777",
+        },
+      }),
+    }), env);
+    const remaining = await getChannels(env, "source");
+    assert.equal(remaining.length, 0);
+  });
+});

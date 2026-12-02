@@ -1,6 +1,7 @@
 import {
   tg, esc, ROLES, PLANS, APP_ORIGIN, getChannels, addChannel, getSetting, setSetting,
-  setState, clearState, formatDelay, shortenUrl, getStarPrices, starsEnabled,
+  setState, clearState, formatDelay, shortenUrl, shortenUrlDetailed,
+  normalizeShortlinkDomain, normalizeShortlinkKey, getStarPrices, starsEnabled,
   getSubExpiry, fmtDate, dayString, alertOwner, makeDeepLink
 } from "./core.js";
 import { checkAndRunScheduledDigest } from "./digest.js";
@@ -331,8 +332,21 @@ export async function handleSettingInput(env, msg, field) {
     return;
   }
 
-  if (field === "shortlink_domain") value = value.replace(/^https?:\/\//i, "").replace(/\/.*$/, "").toLowerCase();
-  if (field === "shortlink_key") await tg(env, "deleteMessage", { chat_id: chatId, message_id: msg.message_id });
+  if (field === "shortlink_domain") {
+    value = normalizeShortlinkDomain(value);
+    if (!value || !/^[a-z0-9.-]+(?::\d+)?$/i.test(value) || (!value.includes(".") && !value.startsWith("localhost"))) {
+      await tg(env, "sendMessage", { chat_id: chatId, text: "Please send a valid domain (e.g. linkmorph.in or shortxlinks.in), or /cancel." });
+      return;
+    }
+  }
+  if (field === "shortlink_key") {
+    await tg(env, "deleteMessage", { chat_id: chatId, message_id: msg.message_id });
+    value = normalizeShortlinkKey(value);
+    if (!value) {
+      await tg(env, "sendMessage", { chat_id: chatId, text: "Invalid API key. Please send your API key or /cancel." });
+      return;
+    }
+  }
 
   await setSetting(env, field, value);
   await clearState(env, userId);
@@ -341,8 +355,17 @@ export async function handleSettingInput(env, msg, field) {
   const domain = await getSetting(env, "shortlink_domain");
   const key = await getSetting(env, "shortlink_key");
   if (domain && key) {
-    const test = await shortenUrl(env, "https://t.me/telegram");
-    note += test ? " Test shortlink worked ✅" : " ⚠️ Test failed. Check domain and API key.";
+    const test = await shortenUrlDetailed(env, "https://t.me/telegram");
+    if (test.url) {
+      if ((await getSetting(env, "shortlink_enabled")) === null) {
+        await setSetting(env, "shortlink_enabled", "1");
+        note += " Test shortlink worked ✅ (Auto-enabled!)";
+      } else {
+        note += " Test shortlink worked ✅";
+      }
+    } else {
+      note += ` ⚠️ Test failed (${esc(test.error || "Check domain and API key")}).`;
+    }
   }
   const menu = await buildShortlinkMenu(env, note);
   await tg(env, "sendMessage", { chat_id: chatId, text: menu.text, parse_mode: "HTML", reply_markup: { inline_keyboard: menu.buttons } });
@@ -556,8 +579,8 @@ export async function sendStatus(env, chatId) {
   lines.push(`🗑 Deletions waiting: ${q.n} (${q.due || 0} due now)`);
 
   if ((await getSetting(env, "shortlink_enabled")) === "1") {
-    const test = await shortenUrl(env, "https://t.me/telegram");
-    lines.push(test ? "✅ Shortlink: working (Anti-Copy Shield ON)" : "⚠️ Shortlink: NOT working");
+    const test = await shortenUrlDetailed(env, "https://t.me/telegram");
+    lines.push(test.url ? "✅ Shortlink: working (Anti-Copy Shield ON)" : `⚠️ Shortlink: NOT working (${esc(test.error || "Check domain & API key")})`);
   } else {
     lines.push("➖ Shortlink: off");
   }

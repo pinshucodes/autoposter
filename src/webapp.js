@@ -1,6 +1,6 @@
 import {
   tg, esc, safeEqual, PLANS, getSetting, getSubExpiry, getStarPrices,
-  starsEnabled, activateSubscription, fmtDate, getBotUsername, shortenUrl, alertOwner
+  starsEnabled, activateSubscription, fmtDate, getBotUsername, shortenUrlDetailed, alertOwner
 } from "./core.js";
 
 async function hmacSha256(key, data) {
@@ -55,11 +55,18 @@ export async function handleApi(request, env, path) {
       return json({ error: "This verification session has expired. Please tap the button in the bot again." }, 400);
     }
     const username = await getBotUsername(env);
-    const short = await shortenUrl(env, `https://t.me/${username}?start=v_${tok}`);
-    if (!short) return json({ error: "Verification server is busy. Please try again." }, 500);
+    if (!username) {
+      await alertOwner(env, "bot_username", "Bot username could not be resolved in /api/verify-link.");
+      return json({ error: "Verification server is busy. Please try again." }, 500);
+    }
+    const res = await shortenUrlDetailed(env, `https://t.me/${username}?start=v_${tok}`);
+    if (!res.url) {
+      await alertOwner(env, "shortlink_verify", `Verification shortlink failed: ${res.error || "unknown error"}`);
+      return json({ error: "Verification server is busy. Please try again." }, 500);
+    }
     // Ensure verification token is NOT deleted or invalidated before shortener redirect succeeds
     await env.DB.prepare("UPDATE tokens SET created = ? WHERE token = ?").bind(Date.now(), tok).run();
-    return json({ url: short });
+    return json({ url: res.url });
   }
 
   const upiId = await getSetting(env, "upi_id");
@@ -200,7 +207,7 @@ else {
       return;
     }
     titleEl.textContent = "🛡️ Security Check Ready"; descEl.textContent = "Tap below and complete the short step to unlock your file.";
-    btnEl.style.display = "block"; btnEl.onclick = function() { btnEl.disabled = true; tg.openLink(d.url, { try_instant_view: false }); setTimeout(() => tg.close(), 350); };
+    btnEl.style.display = "block"; btnEl.onclick = function() { btnEl.disabled = true; try { tg.openLink(d.url, { try_instant_view: false }); } catch (_) { window.open(d.url, "_blank"); } setTimeout(() => { try { tg.close(); } catch (_) {} }, 500); setTimeout(() => { btnEl.disabled = false; }, 3000); };
   }).catch(() => { errEl.textContent = "Network error. Please try again."; });
 }
 </script></body></html>`;

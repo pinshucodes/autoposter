@@ -1,14 +1,15 @@
 import { sendDailyDigest } from "./digest.js";
 import { handleTestCommand } from "./testmode.js";
 import {
-  tg, esc, safeEqual, ROLES, PLANS, MIN_VERIFY_SECONDS, setAppOrigin,
+  tg, esc, safeEqual, ROLES, PLANS, MIN_VERIFY_SECONDS, APP_ORIGIN, setAppOrigin,
   getSetting, setSetting, getChannels, addChannel, removeChannel,
   setState, getState, clearState, getFileRow, getBatchRow, getBotUsername,
   makeDeepLink, isRateLimited, recordUser, activateSubscription, fmtDate,
   dayString, sendFileToUser, sendBatchMenuToUser, deliverFile, deliverBatch,
-  getMissingChannels, starsEnabled, formatDelay, shortenUrl, isVerifiedLast6Hours
+  getMissingChannels, starsEnabled, formatDelay, shortenUrl, shortenUrlDetailed,
+  isVerifiedLast6Hours, isVerifiedForTarget
 } from "./core.js";
-export { shortenUrl } from "./core.js";
+export { shortenUrl, shortenUrlDetailed } from "./core.js";
 import { handleChannelPost } from "./media.js";
 import {
   MAIN_MENU, showMainMenu, showRoleMenu, showCoverMenu, showDeleteMenu,
@@ -50,11 +51,18 @@ async function handleMessage(msg, env) {
       const t = await env.DB.prepare("SELECT file_row_id, user_id, created FROM tokens WHERE token = ?").bind(tok[1]).first();
       const fresh = t && Date.now() - t.created < 60 * 60 * 1000;
       if (!t || String(t.user_id) !== userId || !fresh) {
-        // If user already has an active 6-hour pass granted within the last 120 seconds,
-        // this is a duplicate /start request from double-tapping or concurrent redemption.
+        // If user already redeemed a verification within the last 120 seconds,
+        // ignore duplicate /start request from double-tapping or concurrent redemption.
         const activePass = await env.DB.prepare("SELECT value FROM settings WHERE key = ?").bind(`vpass_${userId}`).first();
         if (activePass && Number(activePass.value) > Date.now() + (6 * 3600 - 120) * 1000) {
           return;
+        }
+        const activeGrace = await env.DB.prepare("SELECT value FROM settings WHERE key = ?").bind(`vgrace_${userId}`).first();
+        if (activeGrace && activeGrace.value) {
+          try {
+            const g = JSON.parse(activeGrace.value);
+            if (g && Number(g.exp) > Date.now() + (15 * 60 - 120) * 1000) return;
+          } catch (_) {}
         }
         await tg(env, "sendMessage", { chat_id: chatId, text: "⚠️ This verification link is invalid or has expired. Please tap the button on the channel post again." });
         return;
@@ -68,8 +76,14 @@ async function handleMessage(msg, env) {
       await env.DB.prepare("INSERT INTO verifications (user_id, file_row_id, day) VALUES (?, ?, ?)").bind(userId, Math.abs(t.file_row_id), dayString(0)).run();
 
       const justVerified = true;
-      // Immediately write 6-hour pass (vpass_${userId}) so user is never prompted again
-      await setSetting(env, `vpass_${userId}`, String(Date.now() + 6 * 3600 * 1000));
+      const passEnabled = (await getSetting(env, "vpass_enabled")) !== "0";
+      if (passEnabled) {
+        // Immediately write 6-hour pass (vpass_${userId}) so user is never prompted again
+        await setSetting(env, `vpass_${userId}`, String(Date.now() + 6 * 3600 * 1000));
+      } else {
+        // Targeted 15-min ForceSub grace pass for this specific file/batch only
+        await setSetting(env, `vgrace_${userId}`, JSON.stringify({ target: t.file_row_id, exp: Date.now() + 15 * 60 * 1000 }));
+      }
 
       if (t.file_row_id < 0) {
         const batch = await getBatchRow(env, -t.file_row_id);
@@ -347,7 +361,8 @@ async function handleButton(query, env) {
     await tg(env, "answerCallbackQuery", { callback_query_id: query.id });
     await tg(env, "deleteMessage", { chat_id: chatId, message_id: messageId });
 
-    const isVerified = await isVerifiedLast6Hours(env, query.from.id);
+    const targetId = action === "chkb" ? -Number(parts[1]) : Number(parts[1]);
+    const isVerified = await isVerifiedForTarget(env, query.from.id, targetId);
     if (action === "chkb") {
       const batch = await getBatchRow(env, Number(parts[1]));
       if (batch) await deliverBatch(env, chatId, query.from.id, batch, isVerified);
@@ -401,8 +416,9 @@ async function handleButton(query, env) {
     return;
   }
   if (action === "rm" && ROLES[parts[1]]) {
-    const page = Number.isInteger(Number(parts[2])) ? Number(parts[2]) : 0;
-    const targetChatId = Number.isInteger(Number(parts[2])) ? parts.slice(3).join(":") : parts.slice(2).join(":");
+    const hasPage = parts.length >= 4 && /^\d+$/.test(parts[2]);
+    const page = hasPage ? Number(parts[2]) : 0;
+    const targetChatId = hasPage ? parts.slice(3).join(":") : parts.slice(2).join(":");
     await removeChannel(env, parts[1], targetChatId);
     await showRoleMenu(env, chatId, messageId, parts[1], page);
     return;
@@ -575,7 +591,11 @@ async function handleButton(query, env) {
       await setState(env, userId, `set:${fieldMap[sub]}`);
       await tg(env, "editMessageText", {
         chat_id: chatId, message_id: messageId,
-        text: sub === "domain" ? "🌐 Send shortlink domain:" : sub === "key" ? "🔑 Send shortlink API key:" : "🎬 Send tutorial link:",
+        text: sub === "domain"
+          ? "🌐 Send shortlink domain (e.g. <code>linkmorph.in</code> or <code>shortxlinks.in</code>):"
+          : sub === "key"
+            ? "🔑 Send shortlink API key:"
+            : "🎬 Send tutorial link:",
         parse_mode: "HTML", reply_markup: { inline_keyboard: [[{ text: "✖️ Cancel", callback_data: "sl:menu" }]] },
       });
       return;
@@ -600,7 +620,11 @@ async function handleButton(query, env) {
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
+    const prevOrigin = APP_ORIGIN;
     setAppOrigin(url.origin);
+    if (prevOrigin !== url.origin && url.origin.startsWith("https://") && !url.hostname.includes("localhost")) {
+      try { await setSetting(env, "app_origin", url.origin); } catch (_) {}
+    }
 
     if (request.method === "GET" && url.pathname.replace(/\/+$/, "") === "/verify") {
       return new Response(VERIFY_HTML, { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" } });
