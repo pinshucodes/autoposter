@@ -1,7 +1,7 @@
 import {
   tg, esc, ROLES, PLANS, getChannels, getSetting, setSetting,
   setState, clearState, formatDelay, shortlinkReady, shortenUrlDetailed,
-  normalizeShortlinkDomain, normalizeShortlinkKey, getStarPrices, starsEnabled,
+  normalizeShortlinkDomain, isValidShortlinkDomain, normalizeShortlinkKey, getStarPrices, starsEnabled,
   getSubExpiry, fmtDate, dayString, alertOwner, makeDeepLink, getHttpsOrigin
 } from "./core.js";
 import { checkAndRunScheduledDigest } from "./digest.js";
@@ -342,7 +342,7 @@ export async function handleSettingInput(env, msg, field) {
 
   if (field === "shortlink_domain") {
     value = normalizeShortlinkDomain(value);
-    if (!value || !/^[a-z0-9.-]+(?::\d+)?$/i.test(value) || (!value.includes(".") && !value.startsWith("localhost"))) {
+    if (!isValidShortlinkDomain(value)) {
       await tg(env, "sendMessage", { chat_id: chatId, text: "Please send a valid domain (e.g. linkmorph.in or shortxlinks.in), or /cancel." });
       return;
     }
@@ -380,7 +380,10 @@ export async function handleSettingInput(env, msg, field) {
     }
   }
   const menu = await buildShortlinkMenu(env, note);
-  await tg(env, "sendMessage", { chat_id: chatId, text: menu.text, parse_mode: "HTML", reply_markup: { inline_keyboard: menu.buttons } });
+  await tg(env, "sendMessage", {
+    chat_id: chatId, text: menu.text, parse_mode: "HTML",
+    disable_web_page_preview: true, reply_markup: { inline_keyboard: menu.buttons },
+  });
 }
 
 export function extractChannelRef(msg) {

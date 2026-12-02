@@ -7,7 +7,7 @@ import {
   makeDeepLink, isRateLimited, recordUser, activateSubscription, fmtDate,
   dayString, sendFileToUser, sendBatchMenuToUser, deliverFile, deliverBatch,
   getMissingChannels, starsEnabled, formatDelay, shortenUrlDetailed,
-  normalizeShortlinkDomain, normalizeShortlinkKey,
+  isValidShortlinkDomain, normalizeShortlinkKey,
   isVerifiedForTarget
 } from "./core.js";
 export { shortenUrl, shortenUrlDetailed } from "./core.js";
@@ -186,7 +186,7 @@ async function handleMessage(msg, env) {
     return;
   }
 
-    if (text.startsWith("/digest")) {
+  if (text.startsWith("/digest")) {
     await clearState(env, userId);
     const res = await sendDailyDigest(env, { tg, getChannels, getSetting, setSetting, makeDeepLink });
     await tg(env, "sendMessage", {
@@ -620,10 +620,12 @@ async function handleButton(query, env) {
       if (on) {
         await setSetting(env, "shortlink_enabled", "0");
       } else {
-        const d = normalizeShortlinkDomain(await getSetting(env, "shortlink_domain"));
+        const rawDom = await getSetting(env, "shortlink_domain");
         const k = normalizeShortlinkKey(await getSetting(env, "shortlink_key"));
-        if (!d || !k) {
+        if (!rawDom || !k) {
           note = "⚠️ Set Domain & API Key first.";
+        } else if (!isValidShortlinkDomain(rawDom)) {
+          note = "⚠️ Saved domain is invalid. Please set a valid domain first.";
         } else if (/•/.test(k) || /[^\x21-\x7E]/.test(k)) {
           note = "⚠️ Saved API key looks masked or contains invalid characters. Please set a valid unmasked API key first.";
         } else {

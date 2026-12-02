@@ -267,20 +267,21 @@ async function buildChannelPostView(env, meta, info, items, showMediaInfo, sampl
   );
 
   // Keep caption within Telegram's 1024-char photo caption limit
+  const trimSurrogate = (s) => String(s || "").replace(/[\uD800-\uDBFF]$/, "");
   let caption = lines.join("\n");
   if (caption.length > 1024 && plotIdx >= 0) {
     const over = caption.length - 1024;
     const rawPlot = String(meta.plot);
     const keepLen = Math.max(0, rawPlot.length - over - 24);
-    lines[plotIdx] = keepLen >= 20 ? `\n📝 <i>${esc(rawPlot.slice(0, keepLen).trim())}…</i>` : "";
+    lines[plotIdx] = keepLen >= 20 ? `\n📝 <i>${esc(trimSurrogate(rawPlot.slice(0, keepLen).trim()))}…</i>` : "";
     caption = lines.filter((l, i) => !(i === plotIdx && l === "")).join("\n");
   }
   if (caption.length > 1024) {
     const plain = caption.replace(/<[^>]+>/g, "")
       .replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
-    let cut = plain.slice(0, 1020);
+    let cut = trimSurrogate(plain.slice(0, 1020));
     while (cut.length > 0 && `${esc(cut)}…`.length > 1024) {
-      cut = cut.slice(0, -10);
+      cut = trimSurrogate(cut.slice(0, -10));
     }
     caption = `${esc(cut)}…`;
   }
@@ -365,7 +366,10 @@ export async function handleChannelPost(post, env) {
     let photoCaption = `📄 <b>${esc(safeTitle)}</b>${sizeLine}`;
     while (photoCaption.length > 1024 && safeTitle.length > 0) {
       const excess = photoCaption.length - 1024;
-      safeTitle = safeTitle.slice(0, Math.max(0, safeTitle.length - Math.max(1, Math.ceil(excess / 2)))).trimEnd();
+      safeTitle = safeTitle
+        .slice(0, Math.max(0, safeTitle.length - Math.max(1, Math.ceil(excess / 2))))
+        .trimEnd()
+        .replace(/[\uD800-\uDBFF]$/, "");
       photoCaption = safeTitle ? `📄 <b>${esc(safeTitle)}…</b>${sizeLine}` : `📄 <b>PDF</b>${sizeLine}`;
     }
     const fullCaption = `📄 <b>${esc(title)}</b>${sizeLine}`;

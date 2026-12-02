@@ -277,6 +277,14 @@ export function normalizeShortlinkDomain(raw) {
   return d;
 }
 
+export function isValidShortlinkDomain(raw) {
+  const d = normalizeShortlinkDomain(raw);
+  if (!d || !/^[a-z0-9.-]+(?::\d+)?$/i.test(d)) return false;
+  const host = d.split(":")[0];
+  if (host === "localhost") return true;
+  return host.includes(".") && !host.startsWith(".") && !host.endsWith(".") && !host.includes("..");
+}
+
 export function normalizeShortlinkKey(raw) {
   let k = String(raw || "").trim();
   if (!k) return "";
@@ -288,9 +296,42 @@ export function normalizeShortlinkKey(raw) {
 
   let sawStructured = false;
 
-  // 1. Extract from full HTTP/HTTPS URLs (e.g. template URLs or curl commands)
+  // 1. Extract from Authorization: Bearer ... / Bearer ... / X-API-Key: ...
+  const bearerMatch = k.match(/(?:^|[\s"'`])authorization[ \t]*:[ \t]*["']?bearer[ \t]+([^\s"'`\\]+)["']?|(?:^|[\s"'`])bearer[ \t]+["']?([^\s"'`\\]+)["']?/i);
+  if (bearerMatch) {
+    const val = stripOuterQuotes(bearerMatch[1] || bearerMatch[2]);
+    if (val) return val;
+    sawStructured = true;
+  } else if (/(?:^|[\s"'`])(?:authorization[ \t]*:[ \t]*["']?)?bearer\b/i.test(k)) {
+    sawStructured = true;
+  }
+
+  const headerKeyMatch = k.match(/(?:^|[\s"'`])x-api-key[ \t]*:[ \t]*["']?([^\s"'`\\]+)["']?/i);
+  if (headerKeyMatch) {
+    const val = stripOuterQuotes(headerKeyMatch[1]);
+    if (val) return val;
+    sawStructured = true;
+  } else if (/(?:^|[\s"'`])x-api-key[ \t]*:/i.test(k)) {
+    sawStructured = true;
+  }
+
+  // 2. Extract from JSON / curl -d '{"api_key":"...","url":"..."}' or escaped \"api_key\":\"...\"
+  for (const jm of k.matchAll(/\\?["'](?:api_key|apikey|api|token|key)\\?["']\s*:\s*\\?["']([^"'\\]*)\\?["']/gi)) {
+    sawStructured = true;
+    const val = stripOuterQuotes(jm[1]);
+    if (val) return val;
+  }
+
+  // 3. Extract from full HTTP/HTTPS URLs (skipping destination URLs under url=/link=/"url":)
   for (const urlMatch of k.matchAll(/https?:\/\/[^\s"'<>`\\]+/gi)) {
     sawStructured = true;
+    const before = k.slice(Math.max(0, urlMatch.index - 48), urlMatch.index);
+    if (
+      /(?:^|[?&\s"'`])(?:url|link|dest(?:ination)?|target|redirect)\s*=\s*["']?$/i.test(before) ||
+      /\\?["'](?:url|urls|link|links|dest(?:ination)?|target|redirect)\\?["']\s*:\s*(?:\[\s*)?\\?["']?$/i.test(before)
+    ) {
+      continue;
+    }
     try {
       const parsed = new URL(urlMatch[0]);
       for (const param of ["api", "api_key", "apikey", "token", "key"]) {
@@ -302,29 +343,11 @@ export function normalizeShortlinkKey(raw) {
     } catch (_) {}
   }
 
-  // 2. Extract from Authorization: Bearer ... / Bearer ... / X-API-Key: ...
-  const bearerMatch = k.match(/(?:^|[\s"'`])authorization\s*:\s*bearer\s+([^\s"'`\\]+)|(?:^|[\s"'`])bearer\s+([^\s"'`\\]+)/i);
-  if (bearerMatch) {
-    const val = stripOuterQuotes(bearerMatch[1] || bearerMatch[2]);
-    if (val) return val;
-    sawStructured = true;
-  }
-  const headerKeyMatch = k.match(/(?:^|[\s"'`])x-api-key\s*:\s*([^\s"'`\\]+)/i);
-  if (headerKeyMatch) {
-    const val = stripOuterQuotes(headerKeyMatch[1]);
-    if (val) return val;
-    sawStructured = true;
-  }
-
-  // 3. Extract from JSON / curl -d '{"api_key":"...","url":"..."}' or escaped \"api_key\":\"...\"
-  for (const jm of k.matchAll(/\\?["'](?:api_key|apikey|api|token|key)\\?["']\s*:\s*\\?["']([^"'\\]*)\\?["']/gi)) {
-    sawStructured = true;
-    const val = stripOuterQuotes(jm[1]);
-    if (val) return val;
-  }
-
-  // 4. Extract from query-string or form-encoded snippets (e.g. api=...&url=..., -d "api_key=...&url=...")
-  for (const pm of k.matchAll(/(?:^|[?&\s"'`])(?:api_key|apikey|api|token|key)\s*=\s*(?:["']([^"'\s`]*)["']|([^&\s"'`\\]*))/gi)) {
+  // 4. Extract from non-URL query-string or form-encoded snippets (e.g. api=...&url=..., -d "api_key=...&url=...")
+  const nonUrlText = k
+    .replace(/https?:\/\/[^\s"'<>`\\]+/gi, " ")
+    .replace(/(?:^|[?&\s"'`])(?:url|link|dest(?:ination)?|target|redirect)\s*=\s*[^\s"'`&]*/gi, " ");
+  for (const pm of nonUrlText.matchAll(/(?:^|[?&\s"'`])(?:api_key|apikey|api|token|key)\s*=\s*(?:["']([^"'\s`]*)["']|([^&\s"'`\\]*))/gi)) {
     sawStructured = true;
     const rawVal = pm[1] !== undefined ? pm[1] : pm[2];
     const val = stripOuterQuotes(decodeSafe(rawVal));
@@ -338,7 +361,7 @@ export function normalizeShortlinkKey(raw) {
 
   // 5. Plain key with optional simple label prefix (e.g. "api_key: <key>")
   k = k.replace(/^(?:authorization\s*:\s*)?bearer\s+/i, "").trim();
-  k = k.replace(/^(?:api_?key|api|token|key)\s*[=:]\s*/i, "").trim();
+  k = k.replace(/^(?:x-api-key|api_?key|api|token|key)\s*[=:]\s*/i, "").trim();
   return stripOuterQuotes(k);
 }
 
@@ -347,7 +370,7 @@ export async function shortlinkReady(env) {
   const domain = await getSetting(env, "shortlink_domain");
   const key = await getSetting(env, "shortlink_key");
   const cleanKey = normalizeShortlinkKey(key);
-  return on === "1" && !!normalizeShortlinkDomain(domain) && !!cleanKey && !/[^\x21-\x7E]/.test(cleanKey);
+  return on === "1" && isValidShortlinkDomain(domain) && !!cleanKey && !/[^\x21-\x7E]/.test(cleanKey);
 }
 
 export async function shortenUrlDetailed(env, longUrl) {
@@ -366,7 +389,7 @@ export async function shortenUrlDetailed(env, longUrl) {
 
   const cleanDomain = normalizeShortlinkDomain(domain);
   const cleanKey = normalizeShortlinkKey(key);
-  if (!cleanDomain || !cleanKey) {
+  if (!isValidShortlinkDomain(cleanDomain) || !cleanKey) {
     return { url: null, error: "Invalid shortlink domain or API key" };
   }
   if (/•/.test(cleanKey) || /[^\x21-\x7E]/.test(cleanKey)) {
@@ -378,6 +401,7 @@ export async function shortenUrlDetailed(env, longUrl) {
     cleanDomain.includes("linkmorph") ||
     cleanDomain.includes("shortxlinks") ||
     cleanDomain.includes("oxiana") ||
+    cleanDomain.includes("shortxurl") ||
     cleanDomain.includes("softurl");
   const isHttp =
     (/^http:\/\//i.test(rawDomainStr) ||
@@ -419,6 +443,7 @@ export async function shortenUrlDetailed(env, longUrl) {
             h.includes("linkmorph") ||
             h.includes("shortxlinks") ||
             h.includes("oxiana") ||
+            h.includes("shortxurl") ||
             h.includes("softurl")
           ) {
             result = result.replace(/^http:\/\//i, "https://");
@@ -453,10 +478,16 @@ export async function shortenUrlDetailed(env, longUrl) {
 
   const parseShortUrl = (data, baseHost, resOk = true) => {
     if (!data || typeof data !== "object") return null;
+    const stStr = typeof data.status === "string" ? data.status.trim().toLowerCase() : "";
     const hasExplicitError =
-      data.status === "error" ||
-      data.status === "fail" ||
-      data.status === "failed" ||
+      stStr === "error" ||
+      stStr === "fail" ||
+      stStr === "failed" ||
+      stStr === "false" ||
+      stStr === "0" ||
+      stStr.startsWith("err") ||
+      (typeof data.status === "number" && data.status >= 400) ||
+      (typeof data.statusCode === "number" && data.statusCode >= 400) ||
       data.status === false ||
       data.status === 0 ||
       data.success === false ||
@@ -560,12 +591,19 @@ export async function shortenUrlDetailed(env, longUrl) {
       }
     }
 
-    if (resOk && !(data.message && data.status !== "success" && data.success !== true && data.ok !== true)) {
+    const isExplicitOk = stStr === "success" || stStr === "ok" || data.status === 200 || stStr === "200" || data.success === true || data.ok === true;
+    if (resOk && !(data.message && !isExplicitOk)) {
       const slugKeys = ["alias", "short_code", "shortCode", "code", "slug"];
       for (const obj of containers) {
         for (const k of slugKeys) {
           if (typeof obj[k] === "string") {
-            if (k === "code" && /^(?:err(?:or)?|invalid|unauth|forbidden|not_found|bad_request|failed?|rate_limit)/i.test(obj[k])) continue;
+            if (
+              k === "code" &&
+              (/^[A-Z0-9]+_[A-Z0-9_]+$/.test(obj[k]) ||
+                /^(?:err(?:or)?|invalid|unauth|forbidden|not_found|bad_|failed?|rate_limit|expired|revoked|denied|blocked|disabled)/i.test(obj[k]))
+            ) {
+              continue;
+            }
             const u = normalizeResolvedUrl(obj[k], baseHost, true);
             if (u) return u;
           }
@@ -590,7 +628,8 @@ export async function shortenUrlDetailed(env, longUrl) {
       const firstVal = vals.find((x) => typeof x === "string" && x.trim());
       if (firstVal) return firstVal.trim();
     }
-    if (data.status === "error" || data.status === "fail") return "API returned status=error";
+    const stLower = typeof data.status === "string" ? data.status.trim().toLowerCase() : "";
+    if (stLower === "error" || stLower === "fail" || stLower === "failed") return "API returned status=error";
     return `HTTP ${status}`;
   };
 
@@ -641,7 +680,12 @@ export async function shortenUrlDetailed(env, longUrl) {
         const short = parseShortUrl(data, resolvedHost, res.ok);
         if (short) return { url: short, status: res.status, apiErr: null, structured: false };
         const apiErr = extractApiError(data, res.status);
-        const structured = Boolean(data.message || data.error || data.msg || data.detail || data.errors || data.status === "error");
+        const stLower = typeof data.status === "string" ? data.status.trim().toLowerCase() : "";
+        const structured = Boolean(
+          data.message || data.error || data.msg || data.detail || data.errors ||
+          stLower === "error" || stLower === "fail" || stLower === "failed" ||
+          (typeof data.status === "number" && data.status >= 400)
+        );
         console.log(`${label} error (${res.status}) from ${baseHost}:`, apiErr);
         noteError(apiErr, structured);
         return { url: null, status: res.status, apiErr, structured };

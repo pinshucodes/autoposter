@@ -14,6 +14,7 @@ import {
   shortenUrl,
   shortenUrlDetailed,
   normalizeShortlinkDomain,
+  isValidShortlinkDomain,
   normalizeShortlinkKey,
   shortlinkReady,
   isVerifiedLast6Hours,
@@ -1091,5 +1092,99 @@ describe("autoposter shortener & core flows", () => {
     payStarsBtn.onclick();
     await new Promise((r) => setTimeout(r, 10));
     assert.equal(appCtx.document.getElementById("app-err").textContent, "Payment gateway limit reached");
+  });
+
+  it("resists destination ?token= leaks, quoted headers, invalid domains, status=Error/401 slugs, and emoji surrogate truncation", async () => {
+    // 1. Destination URL ?token= / ?key= inside curl, JSON, or ?api=&url= must NOT leak as API key
+    assert.equal(
+      normalizeShortlinkKey(`curl -X POST https://linkmorph.in/api/v1/quick-shorten -d '{"url":"https://example.com?token=not_me","api_key":"lm_api_real"}'`),
+      "lm_api_real"
+    );
+    assert.equal(normalizeShortlinkKey("https://linkmorph.in/api?api=&url=https://example.com?token=not_me"), "");
+    assert.equal(normalizeShortlinkKey("https://shortxlinks.in/api?url=https://example.com?token=not_me"), "");
+    assert.equal(normalizeShortlinkKey("api=&url=example.com?token=not_me"), "");
+    assert.equal(
+      normalizeShortlinkKey(`curl -X POST https://linkmorph.in/api/v1/quick-shorten -d '{"api_key":"","url":"https://example.com?token=not_me"}'`),
+      ""
+    );
+    assert.equal(normalizeShortlinkKey('X-API-Key: "my_key_123"'), "my_key_123");
+    assert.equal(normalizeShortlinkKey('Authorization: "Bearer my_key_123"'), "my_key_123");
+    assert.equal(normalizeShortlinkKey("Authorization: Bearer\n-d '{\"api_key\":\"lm_line_ok\"}'"), "lm_line_ok");
+
+    // 2. Domain validation parity across isValidShortlinkDomain, shortlinkReady, sl:toggle, and handleSettingInput
+    assert.equal(isValidShortlinkDomain("linkmorph.in"), true);
+    assert.equal(isValidShortlinkDomain("http://127.0.0.1:8787/"), true);
+    assert.equal(isValidShortlinkDomain("localhost:8787"), true);
+    assert.equal(isValidShortlinkDomain("localhostfoo"), false);
+    assert.equal(isValidShortlinkDomain("bad domain"), false);
+    assert.equal(isValidShortlinkDomain("example..com"), false);
+
+    await setSetting(env, "shortlink_domain", "bad domain");
+    await setSetting(env, "shortlink_key", "sx_valid_key");
+    await setSetting(env, "shortlink_enabled", "0");
+    assert.equal(await shortlinkReady(env), false);
+
+    await worker.fetch(new Request("https://bot.example.workers.dev/", {
+      method: "POST",
+      body: JSON.stringify({
+        callback_query: {
+          id: "cq_bad_dom",
+          from: { id: 999000, first_name: "Owner" },
+          message: { chat: { id: 999000, type: "private" }, message_id: 800 },
+          data: "sl:toggle",
+        },
+      }),
+    }), env);
+    assert.equal(await getSetting(env, "shortlink_enabled"), "0");
+    assert.match(tgCalls.filter((c) => c.method === "editMessageText").pop().body.text, /invalid/i);
+
+    await setSetting(env, "shortlink_enabled", "1");
+    assert.equal(await shortlinkReady(env), false);
+    const badDomMenu = await buildShortlinkMenu(env);
+    assert.match(badDomMenu.text, /Invalid\/Masked/);
+
+    // 3. parseShortUrl rejects capitalized/numeric error statuses and uppercase constant codes on HTTP 200, accepts status="ok" slug
+    await setSetting(env, "shortlink_domain", "shortxlinks.in");
+    await setSetting(env, "shortlink_key", "sx_key");
+    fetchHandler = async () => Response.json({ status: "Error", code: "BAD_KEY" }, { status: 200 });
+    assert.equal(await shortenUrl(env, "https://t.me/MyTestAutoBot?start=b1"), null);
+
+    fetchHandler = async () => Response.json({ status: 401, code: "KEY_EXPIRED" }, { status: 200 });
+    assert.equal(await shortenUrl(env, "https://t.me/MyTestAutoBot?start=b1"), null);
+
+    fetchHandler = async () => Response.json({ code: "INVALID_API_KEY" }, { status: 200 });
+    assert.equal(await shortenUrl(env, "https://t.me/MyTestAutoBot?start=b1"), null);
+
+    fetchHandler = async () => Response.json({ status: "ok", message: "Shortened", code: "ab12" }, { status: 200 });
+    assert.equal(await shortenUrl(env, "https://t.me/MyTestAutoBot?start=b1"), "https://shortxlinks.in/ab12");
+
+    // 4. Emoji PDF caption truncation > 1024 chars never splits a UTF-16 surrogate pair
+    await addChannel(env, "source", "-1009101", "SrcEmojiPDF", null);
+    await addChannel(env, "pdfs", "-1009102", "DstEmojiPDF", null);
+    await setSetting(env, "cover_pdf", "valid_cover_fid");
+    await setSetting(env, "shortlink_enabled", "0");
+
+    await worker.fetch(new Request("https://bot.example.workers.dev/", {
+      method: "POST",
+      body: JSON.stringify({
+        channel_post: {
+          message_id: 900,
+          chat: { id: -1009101, type: "channel" },
+          sender_chat: { id: -1009101, type: "channel" },
+          document: {
+            file_id: "pdf_emoji_fid",
+            file_unique_id: "pdf_emoji_uq",
+            file_name: "emoji.pdf",
+            mime_type: "application/pdf",
+            file_size: 2048000,
+          },
+          caption: "🔥".repeat(600),
+        },
+      }),
+    }), env);
+    const emojiPdfPhoto = tgCalls.find((c) => c.method === "sendPhoto" && String(c.body.chat_id) === "-1009102");
+    assert.ok(emojiPdfPhoto);
+    assert.ok(emojiPdfPhoto.body.caption.length <= 1024);
+    assert.equal(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(emojiPdfPhoto.body.caption), false);
   });
 });
