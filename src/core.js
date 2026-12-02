@@ -95,9 +95,9 @@ export async function tg(env, method, data, retried = false) {
   return json;
 }
 
-let SCHEMA_READY = false;
+const SCHEMA_READY_DBS = new WeakSet();
 export async function ensureExtraTables(env) {
-  if (SCHEMA_READY) return;
+  if (!env || !env.DB || SCHEMA_READY_DBS.has(env.DB)) return;
   try {
     await env.DB.batch([
       env.DB.prepare("CREATE TABLE IF NOT EXISTS media_posts (group_key TEXT PRIMARY KEY, chat_id TEXT, message_id INTEGER, has_photo INTEGER, meta_json TEXT, items_json TEXT, updated INTEGER)"),
@@ -105,7 +105,7 @@ export async function ensureExtraTables(env) {
       env.DB.prepare("CREATE TABLE IF NOT EXISTS batches (batch_id INTEGER PRIMARY KEY AUTOINCREMENT, group_key TEXT, quality TEXT, title TEXT, items_json TEXT, updated INTEGER)"),
       env.DB.prepare("CREATE UNIQUE INDEX IF NOT EXISTS idx_batches_gk_q ON batches(group_key, quality)"),
     ]);
-    SCHEMA_READY = true;
+    SCHEMA_READY_DBS.add(env.DB);
   } catch (err) {
     console.log("Table init note:", err);
   }
@@ -259,30 +259,61 @@ export async function activateSubscription(env, userId, planKey) {
 export function normalizeShortlinkDomain(raw) {
   let d = String(raw || "").trim().replace(/^["']+|["']+$/g, "").trim();
   d = d.replace(/^https?:\/\//i, "").replace(/[/?#].*$/, "").replace(/\.+$/, "").trim().toLowerCase();
-  if (d === "www.linkmorph.in") d = "linkmorph.in";
+  if (
+    d === "www.linkmorph.in" ||
+    d === "www.oxiana.io" ||
+    d === "www.shortxlinks.in" ||
+    d === "www.shortxlinks.com" ||
+    d === "www.softurl.in"
+  ) {
+    d = d.slice(4);
+  }
   return d;
 }
 
 export function normalizeShortlinkKey(raw) {
   let k = String(raw || "").trim().replace(/^["']+|["']+$/g, "").trim();
   if (!k) return "";
-  if (/^https?:\/\//i.test(k) || /[?&](?:api|api_key|apikey|token|key)=/i.test(k)) {
+
+  const urlMatch = k.match(/https?:\/\/[^\s"'<>`\\]+/i);
+  if (urlMatch) {
     try {
-      const parsed = new URL(/^https?:\/\//i.test(k) ? k : `https://dummy.local/${k.startsWith("?") ? k : "?" + k}`);
+      const parsed = new URL(urlMatch[0]);
       const q =
         parsed.searchParams.get("api") ||
         parsed.searchParams.get("api_key") ||
         parsed.searchParams.get("apikey") ||
         parsed.searchParams.get("token") ||
         parsed.searchParams.get("key");
-      if (q && q.trim()) k = q.trim();
+      if (q && q.trim()) return q.trim().replace(/^["']+|["']+$/g, "").trim();
+    } catch (_) {}
+  }
+
+  if (/(?:^|[?&\s])(?:api|api_key|apikey|token|key)=/i.test(k)) {
+    try {
+      const qStr = k.includes("?") ? k.slice(k.indexOf("?") + 1) : k;
+      const params = new URLSearchParams(qStr.replace(/^&+/, ""));
+      const q =
+        params.get("api") ||
+        params.get("api_key") ||
+        params.get("apikey") ||
+        params.get("token") ||
+        params.get("key");
+      if (q && q.trim()) return q.trim().replace(/^["']+|["']+$/g, "").trim();
     } catch (_) {
-      const m = k.match(/[?&](?:api|api_key|apikey|token|key)=([^&\s]+)/i);
+      const m = k.match(/(?:^|[?&\s])(?:api|api_key|apikey|token|key)=([^&\s"']+)/i);
       if (m) {
         try { k = decodeURIComponent(m[1]).trim(); } catch (_) { k = m[1].trim(); }
+        return k;
       }
     }
   }
+
+  const bearerMatch = k.match(/(?:^|[\s"'`])authorization\s*:\s*bearer\s+([^\s"'`\\]+)|^bearer\s+([^\s"'`\\]+)/i);
+  if (bearerMatch) {
+    return (bearerMatch[1] || bearerMatch[2]).replace(/^["']+|["']+$/g, "").trim();
+  }
+
   k = k.replace(/^(?:authorization\s*:\s*)?bearer\s+/i, "").trim();
   k = k.replace(/^(?:api_?key|api|token|key)\s*[=:]\s*/i, "").trim();
   k = k.replace(/^["']+|["']+$/g, "").trim();
@@ -293,7 +324,8 @@ export async function shortlinkReady(env) {
   const on = await getSetting(env, "shortlink_enabled");
   const domain = await getSetting(env, "shortlink_domain");
   const key = await getSetting(env, "shortlink_key");
-  return on === "1" && !!normalizeShortlinkDomain(domain) && !!normalizeShortlinkKey(key);
+  const cleanKey = normalizeShortlinkKey(key);
+  return on === "1" && !!normalizeShortlinkDomain(domain) && !!cleanKey && !/[^\x21-\x7E]/.test(cleanKey);
 }
 
 export async function shortenUrlDetailed(env, longUrl) {
@@ -301,6 +333,8 @@ export async function shortenUrlDetailed(env, longUrl) {
   if (!/^https?:\/\/\S+$/i.test(targetUrl)) {
     return { url: null, error: "Invalid destination URL" };
   }
+  let canonicalTargetUrl = targetUrl;
+  try { canonicalTargetUrl = new URL(targetUrl).href; } catch (_) {}
 
   const domain = await getSetting(env, "shortlink_domain");
   const key = await getSetting(env, "shortlink_key");
@@ -312,6 +346,9 @@ export async function shortenUrlDetailed(env, longUrl) {
   const cleanKey = normalizeShortlinkKey(key);
   if (!cleanDomain || !cleanKey) {
     return { url: null, error: "Invalid shortlink domain or API key" };
+  }
+  if (/•/.test(cleanKey) || /[^\x21-\x7E]/.test(cleanKey)) {
+    return { url: null, error: "API key looks masked or contains invalid characters. Copy the full key." };
   }
 
   const rawDomainStr = String(domain).trim().toLowerCase();
@@ -336,13 +373,16 @@ export async function shortenUrlDetailed(env, longUrl) {
     "null", "undefined", "false", "true", "error", "failed", "success",
     "ok", "active", "inactive", "unauthorized", "forbidden", "invalid", "0",
   ]);
+  const FILE_EXT_TLDS = new Set([
+    "html", "htm", "php", "txt", "json", "xml", "js", "css", "asp", "aspx", "jsp", "py", "rb", "err",
+  ]);
 
   const normalizeResolvedUrl = (rawCandidate, baseHost, allowSlug = false) => {
     if (!rawCandidate || typeof rawCandidate !== "string") return null;
     let result = rawCandidate.trim();
     if (!result || result.includes("<") || /\s/.test(result) || result.length > 512) return null;
     if (BAD_LITERALS.has(result.toLowerCase())) return null;
-    if (result === targetUrl) return null;
+    if (result === targetUrl || result === canonicalTargetUrl) return null;
 
     if (/^\/\//.test(result)) {
       result = `${proto}:${result}`;
@@ -364,8 +404,14 @@ export async function shortenUrlDetailed(env, longUrl) {
         } catch (_) {}
       }
     } else if (result.startsWith("/")) {
+      if (result === "/") return null;
       result = `${proto}://${baseHost}${result}`;
-    } else if (/^[a-z0-9.-]+\.[a-z]{2,}(?::\d+)?(?:\/.*)?$/i.test(result)) {
+    } else if (/^[a-z0-9.-]+\.[a-z]{2,}(?::\d+)?\/.+$/i.test(result)) {
+      const hostPart = result.split("/")[0].split(":")[0].toLowerCase();
+      const tld = hostPart.split(".").pop();
+      if (FILE_EXT_TLDS.has(tld) && hostPart !== cleanDomain.split(":")[0] && hostPart !== baseHost.split(":")[0]) {
+        return null;
+      }
       result = `${proto}://${result}`;
     } else if (allowSlug && /^[A-Za-z0-9_-]{2,128}$/.test(result)) {
       result = `${proto}://${baseHost}/${result}`;
@@ -376,7 +422,7 @@ export async function shortenUrlDetailed(env, longUrl) {
     try {
       const parsed = new URL(result);
       if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
-      if (parsed.href === targetUrl || result === targetUrl) return null;
+      if (parsed.href === targetUrl || parsed.href === canonicalTargetUrl || result === targetUrl) return null;
       return result;
     } catch (_) {
       return null;
@@ -387,10 +433,16 @@ export async function shortenUrlDetailed(env, longUrl) {
     if (!data || typeof data !== "object") return null;
     const hasExplicitError =
       data.status === "error" ||
+      data.status === "fail" ||
+      data.status === "failed" ||
       data.status === false ||
+      data.status === 0 ||
       data.success === false ||
+      data.success === 0 ||
       data.ok === false ||
-      Boolean(data.error);
+      data.ok === 0 ||
+      Boolean(data.error) ||
+      Boolean(data.errors);
     if (hasExplicitError) return null;
 
     const containers = [];
@@ -476,8 +528,6 @@ export async function shortenUrlDetailed(env, longUrl) {
       }
     }
 
-    if (hasExplicitError) return null;
-
     const genericKeys = ["url", "link", "href"];
     for (const obj of containers) {
       for (const k of genericKeys) {
@@ -503,11 +553,27 @@ export async function shortenUrlDetailed(env, longUrl) {
 
   const extractApiError = (data, status) => {
     if (!data || typeof data !== "object") return `HTTP ${status}`;
-    const rawMsg = data.message || data.error || data.msg || data.detail;
+    const rawMsg = data.message || data.error || data.msg || data.detail || data.errors;
     if (typeof rawMsg === "string" && rawMsg.trim()) return rawMsg.trim();
-    if (rawMsg && typeof rawMsg === "object" && typeof rawMsg.message === "string") return rawMsg.message.trim();
-    if (data.status === "error") return "API returned status=error";
+    if (Array.isArray(rawMsg)) {
+      const firstStr = rawMsg.find((x) => typeof x === "string" && x.trim());
+      if (firstStr) return firstStr.trim();
+    }
+    if (rawMsg && typeof rawMsg === "object") {
+      if (typeof rawMsg.message === "string" && rawMsg.message.trim()) return rawMsg.message.trim();
+      const vals = Object.values(rawMsg).flat();
+      const firstVal = vals.find((x) => typeof x === "string" && x.trim());
+      if (firstVal) return firstVal.trim();
+    }
+    if (data.status === "error" || data.status === "fail") return "API returned status=error";
     return `HTTP ${status}`;
+  };
+
+  const isDefinitiveAuthError = (msg) => {
+    if (!msg) return false;
+    const lower = String(msg).toLowerCase();
+    if (/format|missing|required|parameter|method|endpoint|not found/i.test(lower)) return false;
+    return /(invalid|expired|revoked|unauthorized|disabled|incorrect|bad)\b.*(api|key|token)|\b(token|api\s*key)\s+(revoked|expired|invalid|disabled)/i.test(lower);
   };
 
   let bestError = null;
@@ -518,39 +584,50 @@ export async function shortenUrlDetailed(env, longUrl) {
     }
   };
 
-  const tryFetch = async (label, reqUrl, init, baseHost, timeoutMs = 5000) => {
+  const tryFetch = async (label, reqUrl, init, baseHost, timeoutMs = 6000) => {
     try {
       const res = await fetch(reqUrl, {
         ...init,
         signal: AbortSignal.timeout(timeoutMs),
       });
+      let resolvedHost = baseHost;
+      if (res.url) {
+        try {
+          const u = new URL(res.url);
+          if (u.host) resolvedHost = u.host;
+        } catch (_) {}
+      }
       const rawText = (await res.text()).trim();
       if (res.ok && rawText) {
-        const plain = normalizeResolvedUrl(rawText, baseHost, false);
-        if (plain) return plain;
+        const plain = normalizeResolvedUrl(rawText, resolvedHost, false);
+        if (plain) return { url: plain, status: res.status, apiErr: null, structured: false };
       }
       let data = null;
       try {
         data = JSON.parse(rawText);
       } catch (_) {
+        const isShortPlain = rawText && !rawText.startsWith("<") && rawText.length <= 120;
+        const msg = isShortPlain ? rawText : `HTTP ${res.status}`;
         console.log(`${label} non-JSON (${res.status}) from ${baseHost}:`, rawText.slice(0, 200));
-        noteError(`HTTP ${res.status}`, false);
-        return null;
+        noteError(msg, false);
+        return { url: null, status: res.status, apiErr: msg, structured: false };
       }
       if (data) {
-        const short = parseShortUrl(data, baseHost);
-        if (short) return short;
+        const short = parseShortUrl(data, resolvedHost);
+        if (short) return { url: short, status: res.status, apiErr: null, structured: false };
         const apiErr = extractApiError(data, res.status);
-        const isStructured = Boolean(data.message || data.error || data.msg || data.detail || data.status === "error");
+        const structured = Boolean(data.message || data.error || data.msg || data.detail || data.errors || data.status === "error");
         console.log(`${label} error (${res.status}) from ${baseHost}:`, apiErr);
-        noteError(apiErr, isStructured);
+        noteError(apiErr, structured);
+        return { url: null, status: res.status, apiErr, structured };
       }
     } catch (err) {
       const m = err && err.message ? err.message : String(err);
       console.log(`${label} fetch error (${baseHost}):`, m);
       noteError(m, false);
+      return { url: null, status: 0, apiErr: m, structured: false };
     }
-    return null;
+    return { url: null, status: 0, apiErr: null, structured: false };
   };
 
   const isLinkMorph =
@@ -565,30 +642,45 @@ export async function shortenUrlDetailed(env, longUrl) {
 
     for (const host of lmHosts) {
       const scheme = (host.startsWith("127.0.0.1") || host.startsWith("localhost")) && isHttp ? "http" : "https";
-      const attempts = [
-        [
-          "LinkMorph /api",
-          `${scheme}://${host}/api?api=${encodeURIComponent(cleanKey)}&url=${encodeURIComponent(targetUrl)}`,
-          { method: "GET", headers },
-          6000,
-        ],
-        [
+
+      const r1 = await tryFetch(
+        "LinkMorph /api",
+        `${scheme}://${host}/api?api=${encodeURIComponent(cleanKey)}&url=${encodeURIComponent(targetUrl)}`,
+        { method: "GET", headers },
+        host,
+        7500
+      );
+      if (r1.url) return { url: r1.url, error: null };
+
+      // Skip redundant quick-shorten GET/POST if /api already processed the key as valid format and rejected it
+      const skipQuickShorten = r1.structured && r1.status !== 404 && r1.status !== 405 && !/method|endpoint|not found/i.test(r1.apiErr || "");
+
+      if (!skipQuickShorten) {
+        const r2 = await tryFetch(
           "LinkMorph /quick-shorten GET",
           `${scheme}://${host}/api/v1/quick-shorten?api_key=${encodeURIComponent(cleanKey)}&url=${encodeURIComponent(targetUrl)}`,
           { method: "GET", headers },
-          4000,
-        ],
-        [
-          "LinkMorph /links/batch",
-          `${scheme}://${host}/api/v1/links/batch`,
-          {
-            method: "POST",
-            headers: { ...headers, "Authorization": `Bearer ${cleanKey}`, "Content-Type": "application/json" },
-            body: JSON.stringify({ urls: [targetUrl] }),
-          },
-          4000,
-        ],
-        [
+          host,
+          5000
+        );
+        if (r2.url) return { url: r2.url, error: null };
+      }
+
+      const r3 = await tryFetch(
+        "LinkMorph /links/batch",
+        `${scheme}://${host}/api/v1/links/batch`,
+        {
+          method: "POST",
+          headers: { ...headers, "Authorization": `Bearer ${cleanKey}`, "Content-Type": "application/json" },
+          body: JSON.stringify({ urls: [targetUrl] }),
+        },
+        host,
+        5000
+      );
+      if (r3.url) return { url: r3.url, error: null };
+
+      if (!skipQuickShorten && !(r3.structured && isDefinitiveAuthError(r3.apiErr))) {
+        const r4 = await tryFetch(
           "LinkMorph /quick-shorten POST",
           `${scheme}://${host}/api/v1/quick-shorten`,
           {
@@ -596,52 +688,75 @@ export async function shortenUrlDetailed(env, longUrl) {
             headers: { ...headers, "Content-Type": "application/json" },
             body: JSON.stringify({ api_key: cleanKey, url: targetUrl }),
           },
-          3500,
-        ],
-      ];
-      for (const [label, reqUrl, init, timeoutMs] of attempts) {
-        const short = await tryFetch(label, reqUrl, init, host, timeoutMs);
-        if (short) return { url: short, error: null };
+          host,
+          4000
+        );
+        if (r4.url) return { url: r4.url, error: null };
+      }
+
+      if (r1.structured && isDefinitiveAuthError(r1.apiErr) && r3.structured && isDefinitiveAuthError(r3.apiErr)) {
+        break;
       }
     }
     return { url: null, error: bestError ? bestError.msg : "LinkMorph API request failed" };
   }
 
   // Standard ShortX / ShortXLinks / Oxiana / SoftURL / AdLinkFly & compatible REST endpoints
-  const standardAttempts = [
-    [
-      "Shortlink /api",
-      `${proto}://${cleanDomain}/api?api=${encodeURIComponent(cleanKey)}&url=${encodeURIComponent(targetUrl)}`,
-      { method: "GET", headers },
-      6000,
-    ],
-    [
-      "Shortlink /api/v1/shorten",
-      `${proto}://${cleanDomain}/api/v1/shorten?api=${encodeURIComponent(cleanKey)}&url=${encodeURIComponent(targetUrl)}`,
-      { method: "GET", headers },
-      4500,
-    ],
-    [
-      "Shortlink /api/v1/quick-shorten",
-      `${proto}://${cleanDomain}/api/v1/quick-shorten?api_key=${encodeURIComponent(cleanKey)}&url=${encodeURIComponent(targetUrl)}`,
-      { method: "GET", headers },
-      3500,
-    ],
-    [
-      "Shortlink /api/v1/links/batch",
-      `${proto}://${cleanDomain}/api/v1/links/batch`,
-      {
-        method: "POST",
-        headers: { ...headers, "Authorization": `Bearer ${cleanKey}`, "Content-Type": "application/json" },
-        body: JSON.stringify({ urls: [targetUrl] }),
-      },
-      3500,
-    ],
+  const isOxiana = cleanDomain === "oxiana.io" || cleanDomain.endsWith(".oxiana.io");
+  const apiAttempt = [
+    "Shortlink /api",
+    `${proto}://${cleanDomain}/api?api=${encodeURIComponent(cleanKey)}&url=${encodeURIComponent(targetUrl)}`,
+    { method: "GET", headers },
+    8000,
   ];
+  const oxianaAttempt = [
+    "Shortlink /api/v1/shorten",
+    `${proto}://${cleanDomain}/api/v1/shorten?api=${encodeURIComponent(cleanKey)}&url=${encodeURIComponent(targetUrl)}`,
+    { method: "GET", headers },
+    isOxiana ? 8000 : 5000,
+  ];
+  const standardAttempts = isOxiana
+    ? [oxianaAttempt, apiAttempt]
+    : [
+        apiAttempt,
+        oxianaAttempt,
+        [
+          "Shortlink /api?api_key",
+          `${proto}://${cleanDomain}/api?api_key=${encodeURIComponent(cleanKey)}&url=${encodeURIComponent(targetUrl)}`,
+          { method: "GET", headers },
+          4000,
+        ],
+        [
+          "Shortlink /api/v1/quick-shorten",
+          `${proto}://${cleanDomain}/api/v1/quick-shorten?api_key=${encodeURIComponent(cleanKey)}&url=${encodeURIComponent(targetUrl)}`,
+          { method: "GET", headers },
+          4000,
+        ],
+        [
+          "Shortlink /api/v1/links/batch",
+          `${proto}://${cleanDomain}/api/v1/links/batch`,
+          {
+            method: "POST",
+            headers: { ...headers, "Authorization": `Bearer ${cleanKey}`, "Content-Type": "application/json" },
+            body: JSON.stringify({ urls: [targetUrl] }),
+          },
+          4000,
+        ],
+      ];
 
   for (const [label, reqUrl, init, timeoutMs] of standardAttempts) {
-    const short = await tryFetch(label, reqUrl, init, cleanDomain, timeoutMs);
-    if (short) return { url: short, error: null };
+    const r = await tryFetch(label, reqUrl, init, cleanDomain, timeoutMs);
+    if (r.url) return { url: r.url, error: null };
+    if (r.structured && isDefinitiveAuthError(r.apiErr)) {
+      break;
+    }
+  }
+
+  if ((cleanDomain === "shortxurl.in" || cleanDomain === "www.shortxurl.in") && (!bestError || !bestError.structured)) {
+    return {
+      url: null,
+      error: `${cleanDomain} has no active shortener API (${bestError ? bestError.msg : "HTTP 404"}). For ShortXLinks/Oxiana, use shortxlinks.com or oxiana.io`,
+    };
   }
 
   return { url: null, error: bestError ? bestError.msg : "Shortlink API request failed" };
@@ -687,9 +802,11 @@ export async function sendVerifyLink(env, chatId, userId, targetId, displayTitle
     return;
   }
 
+  const rawOrigin = APP_ORIGIN || (await getSetting(env, "app_origin"));
+  const httpsOrigin = rawOrigin && rawOrigin.startsWith("https://") ? rawOrigin : null;
   const keyboard = [];
-  if (APP_ORIGIN && APP_ORIGIN.startsWith("https://")) {
-    keyboard.push([{ text: "🔓 Click Here to Verify", web_app: { url: `${APP_ORIGIN}/verify?t=${token}` } }]);
+  if (httpsOrigin) {
+    keyboard.push([{ text: "🔓 Click Here to Verify", web_app: { url: `${httpsOrigin}/verify?t=${token}` } }]);
   } else {
     const res = await shortenUrlDetailed(env, `https://t.me/${username}?start=v_${token}`);
     if (!res.url) {
@@ -738,7 +855,8 @@ export async function getMissingChannels(env, userId) {
 export async function ensureLink(env, c) {
   if (c.link) return c.link;
   const chat = await tg(env, "getChat", { chat_id: c.chat_id });
-  let link = chat.ok && chat.result.username ? `https://t.me/${chat.result.username}` : null;
+  let link = chat.ok && chat.result && chat.result.username ? `https://t.me/${chat.result.username}` : null;
+  if (!link && chat.ok && chat.result && chat.result.invite_link) link = chat.result.invite_link;
   if (!link) {
     const inv = await tg(env, "exportChatInviteLink", { chat_id: c.chat_id });
     if (inv.ok) link = inv.result;

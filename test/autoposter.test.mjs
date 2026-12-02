@@ -9,6 +9,7 @@ import {
   setSetting,
   getSetting,
   addChannel,
+  ensureExtraTables,
   shortenUrl,
   shortenUrlDetailed,
   normalizeShortlinkDomain,
@@ -508,7 +509,7 @@ describe("autoposter shortener & core flows", () => {
   it("caps daily digest length cleanly under Telegram 4096 chars and preserves persisted app_origin", async () => {
     await setSetting(env, "app_origin", "https://persisted.example.workers.dev");
     await addChannel(env, "forcesub", "-100999", "Updates", "https://t.me/updates");
-    await db.prepare("CREATE TABLE IF NOT EXISTS batches (batch_id INTEGER PRIMARY KEY AUTOINCREMENT, group_key TEXT, quality TEXT, title TEXT, items_json TEXT, updated INTEGER)").run();
+    await ensureExtraTables(env);
 
     for (let i = 1; i <= 30; i++) {
       await db.prepare("INSERT INTO batches (group_key, quality, title, items_json, updated) VALUES (?, 'ALL', ?, ?, ?)")
@@ -609,5 +610,228 @@ describe("autoposter shortener & core flows", () => {
     }), env);
     const remaining = await getChannels(env, "source");
     assert.equal(remaining.length, 0);
+  });
+
+  it("handles pasted templates/curl/masked keys, oxiana routing, filename false-positives, and early auth-error exit", async () => {
+    assert.equal(normalizeShortlinkDomain("https://www.oxiana.io/developers"), "oxiana.io");
+    assert.equal(normalizeShortlinkDomain("www.shortxlinks.in"), "shortxlinks.in");
+    assert.equal(normalizeShortlinkDomain("www.shortxlinks.com"), "shortxlinks.com");
+    assert.equal(normalizeShortlinkDomain("www.softurl.in"), "softurl.in");
+
+    assert.equal(normalizeShortlinkKey("api=sx_key_1&url=https://example.com"), "sx_key_1");
+    assert.equal(normalizeShortlinkKey("api_key=lm_api_abc_123&url=https://example.com"), "lm_api_abc_123");
+    assert.equal(normalizeShortlinkKey('curl "https://linkmorph.in/api?api=lm_api_curl_99"'), "lm_api_curl_99");
+    assert.equal(normalizeShortlinkKey('curl -H "Authorization: Bearer lm_api_hdr_77"'), "lm_api_hdr_77");
+
+    // Masked key rejected cleanly without throwing ByteString error
+    await setSetting(env, "shortlink_domain", "linkmorph.in");
+    await setSetting(env, "shortlink_key", "lm_api_id_••••••••••••");
+    assert.equal(await shortlinkReady(env), false);
+    const maskedRes = await shortenUrlDetailed(env, "https://t.me/MyTestAutoBot?start=f1");
+    assert.equal(maskedRes.url, null);
+    assert.match(maskedRes.error, /masked/i);
+
+    // Owner sending masked key in /settings gets clear warning
+    await worker.fetch(new Request("https://bot.example.workers.dev/", {
+      method: "POST",
+      body: JSON.stringify({
+        callback_query: {
+          id: "cq_masked",
+          from: { id: 999000, first_name: "Owner" },
+          message: { chat: { id: 999000, type: "private" }, message_id: 400 },
+          data: "sl:key",
+        },
+      }),
+    }), env);
+    await worker.fetch(new Request("https://bot.example.workers.dev/", {
+      method: "POST",
+      body: JSON.stringify({
+        message: {
+          message_id: 401,
+          chat: { id: 999000, type: "private" },
+          from: { id: 999000, first_name: "Owner" },
+          text: "lm_api_1234_••••••••",
+        },
+      }),
+    }), env);
+    assert.match(tgCalls.filter((c) => c.method === "sendMessage").pop().body.text, /masked API key/i);
+
+    // Oxiana hits /api/v1/shorten FIRST (1 request, not /api HTML)
+    await setSetting(env, "shortlink_domain", "www.oxiana.io");
+    await setSetting(env, "shortlink_key", "ox_token_123");
+    const oxCalls = [];
+    fetchHandler = async (url) => {
+      oxCalls.push(url);
+      if (url.startsWith("https://oxiana.io/api/v1/shorten?")) {
+        return Response.json({ status: "success", shortenedUrl: "https://oxiana.io/fast1" });
+      }
+      return new Response("<html>200</html>", { status: 200 });
+    };
+    assert.equal(await shortenUrl(env, "https://t.me/MyTestAutoBot?start=b1"), "https://oxiana.io/fast1");
+    assert.equal(oxCalls.length, 1);
+
+    // Definitive auth error stops early (1 request instead of 4+)
+    await setSetting(env, "shortlink_domain", "shortxlinks.in");
+    const authCalls = [];
+    fetchHandler = async (url) => {
+      authCalls.push(url);
+      return Response.json({ status: "error", message: "Invalid API token", shortenedUrl: "" });
+    };
+    const authErr = await shortenUrlDetailed(env, "https://t.me/MyTestAutoBot?start=b1");
+    assert.equal(authErr.url, null);
+    assert.equal(authErr.error, "Invalid API token");
+    assert.equal(authCalls.length, 1);
+
+    // Trailing-slash echo must NOT return original URL; plain-text filenames must NOT become fake URLs
+    await setSetting(env, "shortlink_domain", "linkmorph.in");
+    await setSetting(env, "shortlink_key", "lm_api_0000_valid");
+    fetchHandler = async (url) => {
+      if (url.startsWith("https://linkmorph.in/api?")) {
+        return Response.json({ links: [{ url: "https://example.com/", alias: "abc12" }] });
+      }
+      return new Response("404", { status: 404 });
+    };
+    assert.equal(await shortenUrl(env, "https://example.com"), "https://linkmorph.in/abc12");
+
+    await setSetting(env, "shortlink_domain", "shortxlinks.com");
+    await setSetting(env, "shortlink_key", "sx_live");
+    fetchHandler = async () => new Response("error.txt", { status: 200 });
+    assert.equal(await shortenUrl(env, "https://t.me/MyTestAutoBot?start=b1"), null);
+
+    // CakePHP/AdLinkFly array error extraction
+    fetchHandler = async () => Response.json({ status: "error", message: ["Invalid URL format"] });
+    const arrErr = await shortenUrlDetailed(env, "https://t.me/MyTestAutoBot?start=b1");
+    assert.equal(arrErr.error, "Invalid URL format");
+
+    // shortxurl.in 404 gives helpful guidance
+    await setSetting(env, "shortlink_domain", "shortxurl.in");
+    fetchHandler = async () => new Response("<html>404</html>", { status: 404 });
+    const sxuErr = await shortenUrlDetailed(env, "https://t.me/MyTestAutoBot?start=b1");
+    assert.match(sxuErr.error, /shortxlinks\.com or oxiana\.io/);
+  });
+
+  it("handles double-tap /start v_ in per-movie mode, anonymous channel posts, caption cap, /skipads origin, and digest failures", async () => {
+    // 1. Double-tap /start v_token in vpass_enabled = "0" when user ALREADY passed ForceSub
+    await setSetting(env, "shortlink_enabled", "1");
+    await setSetting(env, "vpass_enabled", "0");
+    await db.prepare("INSERT INTO files (file_id, file_unique_id, kind, send_as, title, size) VALUES (?, ?, 'lecture', 'document', ?, 1000)")
+      .bind("fid_dbl", "uq_dbl", "Movie Dbl").run();
+    await db.prepare("INSERT INTO tokens (token, user_id, file_row_id, created) VALUES (?, ?, ?, ?)")
+      .bind("tokdbl1234", "555222", 1, Date.now() - (MIN_VERIFY_SECONDS + 2) * 1000).run();
+
+    await worker.fetch(new Request("https://bot.example.workers.dev/", {
+      method: "POST",
+      body: JSON.stringify({
+        message: { message_id: 500, chat: { id: 555222, type: "private" }, from: { id: 555222, first_name: "U" }, text: "/start v_tokdbl1234" },
+      }),
+    }), env);
+    assert.equal(tgCalls.filter((c) => c.method === "sendDocument" && c.body.chat_id === 555222).length, 1);
+
+    // Second tap within 120s must NOT emit false "invalid or has expired" error!
+    const beforeMsgs = tgCalls.filter((c) => c.method === "sendMessage" && c.body.chat_id === 555222).length;
+    await worker.fetch(new Request("https://bot.example.workers.dev/", {
+      method: "POST",
+      body: JSON.stringify({
+        message: { message_id: 501, chat: { id: 555222, type: "private" }, from: { id: 555222, first_name: "U" }, text: "/start v_tokdbl1234" },
+      }),
+    }), env);
+    const afterMsgs = tgCalls.filter((c) => c.method === "sendMessage" && c.body.chat_id === 555222).length;
+    assert.equal(afterMsgs, beforeMsgs);
+
+    // 2. Anonymous channel_post without from or sender_chat + 1024-char photo caption guard
+    await addChannel(env, "source", "-1006001", "Src", null);
+    await addChannel(env, "lectures", "-1006002", "Dst", null);
+    await setSetting(env, "shortlink_enabled", "0");
+    await setSetting(env, "meta_enabled", "1");
+    await setSetting(env, "tmdb_key", "tmdb_fake");
+    fetchHandler = async (url) => {
+      if (url.includes("themoviedb.org")) {
+        return Response.json({
+          results: [{
+            title: "Very Long Movie Title",
+            release_date: "2025-01-01",
+            vote_average: 8.5,
+            overview: "X".repeat(950),
+            poster_path: "/poster.jpg",
+          }],
+        });
+      }
+      return new Response("404", { status: 404 });
+    };
+    await worker.fetch(new Request("https://bot.example.workers.dev/", {
+      method: "POST",
+      body: JSON.stringify({
+        channel_post: {
+          message_id: 600,
+          chat: { id: -1006001, type: "channel" },
+          document: {
+            file_id: "fid_anon",
+            file_unique_id: "uq_anon",
+            file_name: "Long.Movie.2025.1080p.Hindi.English.mkv",
+            mime_type: "video/x-matroska",
+            file_size: 2000000000,
+          },
+        },
+      }),
+    }), env);
+    const photoPost = tgCalls.find((c) => c.method === "sendPhoto" && String(c.body.chat_id) === "-1006002");
+    assert.ok(photoPost);
+    assert.ok(photoPost.body.caption.length <= 1024, `Caption ${photoPost.body.caption.length} exceeded 1024`);
+
+    // 3. /skipads blocks non-https origin (uses persisted https origin or refuses gracefully)
+    await db.prepare("DELETE FROM settings WHERE key = 'app_origin'").run();
+    await worker.fetch(new Request("http://127.0.0.1:8787/", {
+      method: "POST",
+      body: JSON.stringify({
+        message: { message_id: 610, chat: { id: 555222, type: "private" }, from: { id: 555222, first_name: "U" }, text: "/skipads" },
+      }),
+    }), env);
+    const skipMsg = tgCalls.filter((c) => c.method === "sendMessage" && c.body.chat_id === 555222).pop();
+    assert.match(skipMsg.body.text, /isn't available yet/);
+
+    // 4. Digest returns ok:false if Telegram rejects all channel posts
+    await addChannel(env, "forcesub", "-1007001", "DeadChan", "https://t.me/dead");
+    const realTgFetch2 = globalThis.fetch;
+    globalThis.fetch = async (input, init = {}) => {
+      const url = typeof input === "string" ? input : input.url;
+      if (url.endsWith("/sendMessage") || url.endsWith("/sendPhoto")) {
+        return Response.json({ ok: false, error_code: 403, description: "Forbidden" });
+      }
+      return realTgFetch2(input, init);
+    };
+    const dRes = await sendDailyDigest(env, { tg, getChannels, getSetting, setSetting, makeDeepLink });
+    assert.equal(dRes.ok, false);
+    globalThis.fetch = realTgFetch2;
+
+    // 5. sl:toggle by owner turns ON and runs live check
+    await setSetting(env, "shortlink_domain", "shortxlinks.com");
+    await setSetting(env, "shortlink_key", "sx_good_key");
+    await setSetting(env, "shortlink_enabled", "0");
+    fetchHandler = async () => Response.json({ status: "success", shortenedUrl: "https://shortxlinks.com/ok9" });
+    await worker.fetch(new Request("https://bot.example.workers.dev/", {
+      method: "POST",
+      body: JSON.stringify({
+        callback_query: {
+          id: "cq_sl_on",
+          from: { id: 999000, first_name: "Owner" },
+          message: { chat: { id: 999000, type: "private" }, message_id: 620 },
+          data: "sl:toggle",
+        },
+      }),
+    }), env);
+    assert.equal(await getSetting(env, "shortlink_enabled"), "1");
+    const editMsg = tgCalls.filter((c) => c.method === "editMessageText").pop();
+    assert.match(editMsg.body.text, /turned ON & test worked/);
+
+    // 6. checkChannel handles getMe transient failure without crashing
+    const { checkChannel } = await import("../src/menus.js");
+    globalThis.fetch = async (input, init = {}) => {
+      const url = typeof input === "string" ? input : input.url;
+      if (url.endsWith("/getChat")) return Response.json({ ok: true, result: { id: -100777, type: "channel", title: "C" } });
+      if (url.endsWith("/getMe")) return Response.json({ ok: false, error_code: 502, description: "Bad Gateway" });
+      return realTgFetch2(input, init);
+    };
+    const chkErr = await checkChannel(env, "-100777", "lectures");
+    assert.match(chkErr.error, /Could not verify bot info/);
   });
 });

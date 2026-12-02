@@ -40,7 +40,7 @@ function makeTitle(post, name) {
 
 async function isTrustedSender(env, post) {
   if (post.sender_chat && post.sender_chat.id === post.chat.id) return true;
-  if (!post.from) return false;
+  if (!post.from) return Boolean(post.chat && post.chat.type === "channel" && !post.sender_chat);
   if (String(post.from.id) === String(env.OWNER_ID)) return true;
   const r = await tg(env, "getChatMember", { chat_id: post.chat.id, user_id: post.from.id });
   return r.ok && (r.result.status === "creator" || r.result.status === "administrator");
@@ -240,6 +240,7 @@ async function buildChannelPostView(env, meta, info, items, showMediaInfo, sampl
     if (items.length) lines.push(`📂 <b>Total Files:</b> ${items.length}`);
   }
 
+  const plotIdx = meta && meta.plot ? lines.length : -1;
   if (meta && meta.plot) lines.push(`\n📝 <i>${esc(meta.plot)}</i>`);
 
   let finalDl = null;
@@ -265,6 +266,19 @@ async function buildChannelPostView(env, meta, info, items, showMediaInfo, sampl
       : `⬇️ <b>Tap below to view all files & download:</b>`
   );
 
+  // Keep caption within Telegram's 1024-char photo caption limit
+  let caption = lines.join("\n");
+  if (caption.length > 1024 && plotIdx >= 0) {
+    const over = caption.length - 1024;
+    const rawPlot = String(meta.plot);
+    const keepLen = Math.max(0, rawPlot.length - over - 24);
+    lines[plotIdx] = keepLen >= 20 ? `\n📝 <i>${esc(rawPlot.slice(0, keepLen).trim())}…</i>` : "";
+    caption = lines.filter((l, i) => !(i === plotIdx && l === "")).join("\n");
+  }
+  if (caption.length > 1024) {
+    caption = esc(caption.replace(/<[^>]+>/g, "").slice(0, 1020)) + "…";
+  }
+
   const buttons = [];
   const sampleChannelUrl = await getSetting(env, "sample_url");
   if (sampleChannelUrl) {
@@ -282,7 +296,7 @@ async function buildChannelPostView(env, meta, info, items, showMediaInfo, sampl
   const tutorialUrl = await getSetting(env, "tutorial_url");
   if (tutorialUrl) buttons.push([{ text: "❓ How to Download", url: tutorialUrl }]);
 
-  return { caption: lines.join("\n"), buttons };
+  return { caption, buttons };
 }
 
 async function upsertSeasonBatch(env, groupKey, quality, title, epEntry) {
@@ -332,9 +346,10 @@ export async function handleChannelPost(post, env) {
   if (!rowId) return;
 
   if (info.kind === "pdf") {
-    const targets = await getChannels(env, "pdfs");
-    if (!targets.length) return;
-    const targetChat = targets[0].chat_id;
+    const rawPdfTargets = await getChannels(env, "pdfs");
+    const { targets: pdfTargets } = await resolveTargetChannels(env, rawPdfTargets, getSetting);
+    if (!pdfTargets.length) return;
+    const targetChat = pdfTargets[0].chat_id;
     const cover = await getSetting(env, "cover_pdf");
     const link = await makeDeepLink(env, `f${rowId}`);
     if (!link) return;

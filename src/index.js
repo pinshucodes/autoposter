@@ -7,6 +7,7 @@ import {
   makeDeepLink, isRateLimited, recordUser, activateSubscription, fmtDate,
   dayString, sendFileToUser, sendBatchMenuToUser, deliverFile, deliverBatch,
   getMissingChannels, starsEnabled, formatDelay, shortenUrl, shortenUrlDetailed,
+  normalizeShortlinkDomain, normalizeShortlinkKey,
   isVerifiedLast6Hours, isVerifiedForTarget
 } from "./core.js";
 export { shortenUrl, shortenUrlDetailed } from "./core.js";
@@ -51,8 +52,15 @@ async function handleMessage(msg, env) {
       const t = await env.DB.prepare("SELECT file_row_id, user_id, created FROM tokens WHERE token = ?").bind(tok[1]).first();
       const fresh = t && Date.now() - t.created < 60 * 60 * 1000;
       if (!t || String(t.user_id) !== userId || !fresh) {
-        // If user already redeemed a verification within the last 120 seconds,
+        // If user already redeemed this verification within the last 120 seconds,
         // ignore duplicate /start request from double-tapping or concurrent redemption.
+        const lastVerified = await getSetting(env, `vlast_${userId}`);
+        if (lastVerified) {
+          try {
+            const v = JSON.parse(lastVerified);
+            if (v && v.tok === tok[1] && Date.now() - Number(v.at) < 120 * 1000) return;
+          } catch (_) {}
+        }
         const activePass = await env.DB.prepare("SELECT value FROM settings WHERE key = ?").bind(`vpass_${userId}`).first();
         if (activePass && Number(activePass.value) > Date.now() + (6 * 3600 - 120) * 1000) {
           return;
@@ -74,6 +82,7 @@ async function handleMessage(msg, env) {
       const used = await env.DB.prepare("DELETE FROM tokens WHERE token = ?").bind(tok[1]).run();
       if (!used.meta.changes) return;
       await env.DB.prepare("INSERT INTO verifications (user_id, file_row_id, day) VALUES (?, ?, ?)").bind(userId, Math.abs(t.file_row_id), dayString(0)).run();
+      await setSetting(env, `vlast_${userId}`, JSON.stringify({ tok: tok[1], at: Date.now() }));
 
       const justVerified = true;
       const passEnabled = (await getSetting(env, "vpass_enabled")) !== "0";
@@ -608,9 +617,21 @@ async function handleButton(query, env) {
     if (sub === "rmtut") await env.DB.prepare("DELETE FROM settings WHERE key = 'tutorial_url'").run();
     if (sub === "toggle") {
       const on = (await getSetting(env, "shortlink_enabled")) === "1";
-      if (on) await setSetting(env, "shortlink_enabled", "0");
-      else if (!(await getSetting(env, "shortlink_domain")) || !(await getSetting(env, "shortlink_key"))) note = "⚠️ Set Domain & API Key first.";
-      else await setSetting(env, "shortlink_enabled", "1");
+      if (on) {
+        await setSetting(env, "shortlink_enabled", "0");
+      } else {
+        const d = normalizeShortlinkDomain(await getSetting(env, "shortlink_domain"));
+        const k = normalizeShortlinkKey(await getSetting(env, "shortlink_key"));
+        if (!d || !k) {
+          note = "⚠️ Set Domain & API Key first.";
+        } else {
+          await setSetting(env, "shortlink_enabled", "1");
+          const test = await shortenUrlDetailed(env, "https://t.me/telegram");
+          note = test.url
+            ? "✅ Shortlink turned ON & test worked!"
+            : `⚠️ Shortlink turned ON, but test failed (${esc(test.error || "Check domain & API key")}).`;
+        }
+      }
     }
     await clearState(env, userId);
     await showShortlinkMenu(env, chatId, messageId, note);

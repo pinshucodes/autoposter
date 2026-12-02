@@ -1,6 +1,7 @@
 import {
   tg, esc, safeEqual, PLANS, getSetting, getSubExpiry, getStarPrices,
-  starsEnabled, activateSubscription, fmtDate, getBotUsername, shortenUrlDetailed, alertOwner
+  starsEnabled, activateSubscription, fmtDate, getBotUsername, shortlinkReady,
+  shortenUrlDetailed, alertOwner
 } from "./core.js";
 
 async function hmacSha256(key, data) {
@@ -59,7 +60,12 @@ export async function handleApi(request, env, path) {
       await alertOwner(env, "bot_username", "Bot username could not be resolved in /api/verify-link.");
       return json({ error: "Verification server is busy. Please try again." }, 500);
     }
-    const res = await shortenUrlDetailed(env, `https://t.me/${username}?start=v_${tok}`);
+    const directUrl = `https://t.me/${username}?start=v_${tok}`;
+    if (!(await shortlinkReady(env))) {
+      await env.DB.prepare("UPDATE tokens SET created = ? WHERE token = ?").bind(Date.now(), tok).run();
+      return json({ url: directUrl });
+    }
+    const res = await shortenUrlDetailed(env, directUrl);
     if (!res.url) {
       await alertOwner(env, "shortlink_verify", `Verification shortlink failed: ${res.error || "unknown error"}`);
       return json({ error: "Verification server is busy. Please try again." }, 500);
@@ -208,7 +214,7 @@ else {
     }
     titleEl.textContent = "🛡️ Security Check Ready"; descEl.textContent = "Tap below and complete the short step to unlock your file.";
     btnEl.style.display = "block"; btnEl.onclick = function() { btnEl.disabled = true; try { tg.openLink(d.url, { try_instant_view: false }); } catch (_) { window.open(d.url, "_blank"); } setTimeout(() => { try { tg.close(); } catch (_) {} }, 500); setTimeout(() => { btnEl.disabled = false; }, 3000); };
-  }).catch(() => { errEl.textContent = "Network error. Please try again."; });
+  }).catch(() => { titleEl.textContent = "⚠️ Connection Error"; descEl.textContent = "Network error while contacting server. Please close and try again."; errEl.textContent = "Network error. Please try again."; });
 }
 </script></body></html>`;
 

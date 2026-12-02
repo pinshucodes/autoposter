@@ -226,7 +226,9 @@ export async function buildPayMenu(env, note) {
 }
 
 export async function sendSkipAds(env, chatId, userId) {
-  if (!APP_ORIGIN) {
+  const rawOrigin = (APP_ORIGIN && APP_ORIGIN.startsWith("https://")) ? APP_ORIGIN : await getSetting(env, "app_origin");
+  const origin = rawOrigin && rawOrigin.startsWith("https://") ? rawOrigin : null;
+  if (!origin) {
     await tg(env, "sendMessage", { chat_id: chatId, text: "Premium isn't available yet. Please try again later." });
     return;
   }
@@ -237,7 +239,7 @@ export async function sendSkipAds(env, chatId, userId) {
     : `⭐ <b>Skip the ads</b>\n\nGet your files instantly, with no verification step.\n\n${plans}`;
   await tg(env, "sendMessage", {
     chat_id: chatId, text, parse_mode: "HTML",
-    reply_markup: { inline_keyboard: [[{ text: "⭐ Choose a plan", web_app: { url: `${APP_ORIGIN}/app` } }]] },
+    reply_markup: { inline_keyboard: [[{ text: "⭐ Choose a plan", web_app: { url: `${origin}/app` } }]] },
   });
 }
 
@@ -346,6 +348,10 @@ export async function handleSettingInput(env, msg, field) {
       await tg(env, "sendMessage", { chat_id: chatId, text: "Invalid API key. Please send your API key or /cancel." });
       return;
     }
+    if (/•/.test(value) || /[^\x21-\x7E]/.test(value)) {
+      await tg(env, "sendMessage", { chat_id: chatId, text: "⚠️ That looks like a masked API key (contains • or invalid characters). Please copy and send the full unmasked API key, or /cancel." });
+      return;
+    }
   }
 
   await setSetting(env, field, value);
@@ -390,6 +396,7 @@ export async function checkChannel(env, ref, role) {
   }
 
   const me = await tg(env, "getMe", {});
+  if (!me.ok || !me.result) return { error: "Could not verify bot info with Telegram. Please try again." };
   const member = await tg(env, "getChatMember", { chat_id: chat.result.id, user_id: me.result.id });
   if (!member.ok || member.result.status !== "administrator") {
     return { error: "Please add me as an <b>admin</b> in that channel first, then send it again." };
@@ -399,6 +406,7 @@ export async function checkChannel(env, ref, role) {
   }
   if (role === "forcesub") {
     let link = chat.result.username ? `https://t.me/${chat.result.username}` : null;
+    if (!link && chat.result.invite_link) link = chat.result.invite_link;
     if (!link) {
       const inv = await tg(env, "exportChatInviteLink", { chat_id: chat.result.id });
       if (inv.ok) link = inv.result;

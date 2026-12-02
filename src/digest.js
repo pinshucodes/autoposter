@@ -2,7 +2,7 @@
 import { ensureExtraTables } from "./core.js";
 import { resolveTargetChannels } from "./testmode.js";
 
-const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 
 const QUALITY_ORDER = ["360p", "480p", "720p", "1080p", "1440p", "2160p 4K", "HD"];
 function sortQualities(a, b) {
@@ -61,7 +61,7 @@ export async function sendDailyDigest(env, { tg, getChannels, getSetting, setSet
   const tutorialUrl = await getSetting(env, "tutorial_url");
   const footerLines = [`🔔 <i>Stay joined for daily 7:00 PM upload updates!</i>`];
   if (tutorialUrl) {
-    footerLines.push(`<blockquote>🎬 <a href="${tutorialUrl}"><b>How to Download (Tutorial) ↗</b></a></blockquote>`);
+    footerLines.push(`<blockquote>🎬 <a href="${esc(tutorialUrl)}"><b>How to Download (Tutorial) ↗</b></a></blockquote>`);
   }
   const footerText = footerLines.join("\n");
 
@@ -99,7 +99,7 @@ export async function sendDailyDigest(env, { tg, getChannels, getSetting, setSet
 
     const entryLines = [
       `<b>${count + 1}. ${icon} ${esc(cleanTitle)}</b><i>${esc(qualTag)}</i>${langLine}`,
-      `<blockquote>👉 <a href="${botUrl}"><b>${btnLabel}</b></a></blockquote>\n`,
+      `<blockquote>👉 <a href="${esc(botUrl)}"><b>${btnLabel}</b></a></blockquote>\n`,
     ];
     const entryLen = entryLines.join("\n").length + 1;
     if (count > 0 && currentLen + entryLen + footerText.length + 50 > 4096) {
@@ -140,6 +140,10 @@ export async function sendDailyDigest(env, { tg, getChannels, getSetting, setSet
       });
     }
     if (res && res.ok) sentCount++;
+  }
+
+  if (sentCount === 0) {
+    return { ok: false, reason: "Could not post digest to target channel(s). Make sure I am an admin with Post Messages permission." };
   }
 
   return { ok: true, sentCount, totalUploads: count };
