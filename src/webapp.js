@@ -1,6 +1,7 @@
 import {
   tg, esc, safeEqual, PLANS, getSetting, getSubExpiry, getStarPrices,
-  starsEnabled, activateSubscription, fmtDate, getBotUsername, shortenUrl, alertOwner
+  starsEnabled, activateSubscription, fmtDate, getBotUsername, shortlinkReady,
+  shortenUrlDetailed, alertOwner
 } from "./core.js";
 
 async function hmacSha256(key, data) {
@@ -55,11 +56,23 @@ export async function handleApi(request, env, path) {
       return json({ error: "This verification session has expired. Please tap the button in the bot again." }, 400);
     }
     const username = await getBotUsername(env);
-    const short = await shortenUrl(env, `https://t.me/${username}?start=v_${tok}`);
-    if (!short) return json({ error: "Verification server is busy. Please try again." }, 500);
+    if (!username) {
+      await alertOwner(env, "bot_username", "Bot username could not be resolved in /api/verify-link.");
+      return json({ error: "Verification server is busy. Please try again." }, 500);
+    }
+    const directUrl = `https://t.me/${username}?start=v_${tok}`;
+    if (!(await shortlinkReady(env))) {
+      await env.DB.prepare("UPDATE tokens SET created = ? WHERE token = ?").bind(Date.now(), tok).run();
+      return json({ url: directUrl });
+    }
+    const res = await shortenUrlDetailed(env, directUrl);
+    if (!res.url) {
+      await alertOwner(env, "shortlink_verify", `Verification shortlink failed: ${res.error || "unknown error"}`);
+      return json({ error: "Verification server is busy. Please try again." }, 500);
+    }
     // Ensure verification token is NOT deleted or invalidated before shortener redirect succeeds
     await env.DB.prepare("UPDATE tokens SET created = ? WHERE token = ?").bind(Date.now(), tok).run();
-    return json({ url: short });
+    return json({ url: res.url });
   }
 
   const upiId = await getSetting(env, "upi_id");
@@ -200,8 +213,8 @@ else {
       return;
     }
     titleEl.textContent = "🛡️ Security Check Ready"; descEl.textContent = "Tap below and complete the short step to unlock your file.";
-    btnEl.style.display = "block"; btnEl.onclick = function() { btnEl.disabled = true; tg.openLink(d.url, { try_instant_view: false }); setTimeout(() => tg.close(), 350); };
-  }).catch(() => { errEl.textContent = "Network error. Please try again."; });
+    btnEl.style.display = "block"; btnEl.onclick = function() { btnEl.disabled = true; try { if (String(d.url).toLowerCase().startsWith("https://t.me/") && typeof tg.openTelegramLink === "function") tg.openTelegramLink(d.url); else if (typeof tg.openLink === "function") tg.openLink(d.url, { try_instant_view: false }); else window.open(d.url, "_blank"); } catch (_) { try { window.open(d.url, "_blank"); } catch (_) { location.href = d.url; } } setTimeout(() => { try { tg.close(); } catch (_) {} }, 500); setTimeout(() => { btnEl.disabled = false; }, 3000); };
+  }).catch(() => { titleEl.textContent = "⚠️ Connection Error"; descEl.textContent = "Network error while contacting server. Please close and try again."; errEl.textContent = "Network error. Please try again."; });
 }
 </script></body></html>`;
 
@@ -226,22 +239,25 @@ function el(t, c, x) { var e = document.createElement(t); if (c) e.className = c
 function clear() { while (root.firstChild) root.removeChild(root.firstChild); }
 function api(p, b) { return fetch(p, { method: "POST", headers: { "Content-Type": "application/json", "X-Init-Data": tg ? tg.initData : "" }, body: JSON.stringify(b || {}) }).then(r => r.json()).catch(() => ({ error: "Network error" })); }
 function load() { clear(); root.appendChild(el("p", "sub", "Loading...")); api("/api/me").then(me => { if (me.error) { clear(); root.appendChild(el("p", "sub", me.error)); return; } ME = me; home(me); }); }
+function showErr(msg) { var e = document.getElementById("app-err"); if (!e) { e = el("div", "err"); e.id = "app-err"; root.appendChild(e); } e.textContent = msg || ""; }
 function home(me) {
   clear(); root.appendChild(el("h1", null, "⭐ Skip the ads")); root.appendChild(el("p", "sub", "Get your files instantly, with no verification step."));
   var st = el("div", "card"); st.appendChild(el("b", null, me.premium_until ? "Premium active until " + me.premium_until : "No active plan")); root.appendChild(st);
   me.plans.forEach(p => { var b = el("button", "card plan"); b.appendChild(el("span", null, p.name)); b.appendChild(el("b", null, me.upi_ready ? "Rs " + p.price : "⭐ " + p.stars)); b.onclick = () => choose(p); root.appendChild(b); });
+  var err = el("div", "err"); err.id = "app-err"; root.appendChild(err);
 }
 function choose(p) {
   if (ME.upi_ready && ME.stars_ready) {
     clear(); root.appendChild(el("h1", null, p.name));
     var u = el("button", "btn", "Pay with UPI - Rs " + p.price); u.onclick = () => startPay(p); root.appendChild(u);
     var s = el("button", "btn", "Pay with Stars - ⭐ " + p.stars); s.onclick = () => startStars(p); root.appendChild(s);
+    var err = el("div", "err"); err.id = "app-err"; root.appendChild(err);
     var bk = el("button", "btn ghost", "Back"); bk.onclick = load; root.appendChild(bk); return;
   }
   if (ME.stars_ready) return startStars(p); startPay(p);
 }
-function startStars(p) { api("/api/stars", { plan: p.key }).then(d => { if (!d.error && tg) tg.openInvoice(d.link, st => { if (st === "paid") load(); }); }); }
-function startPay(p) { api("/api/pay", { plan: p.key }).then(d => { if (!d.error) pay(d); }); }
+function startStars(p) { showErr(""); api("/api/stars", { plan: p.key }).then(d => { if (d.error) { showErr(d.error); return; } if (!d.link) { showErr("Could not create invoice."); return; } if (tg && typeof tg.openInvoice === "function") tg.openInvoice(d.link, st => { if (st === "paid") load(); }); else showErr("Open this inside Telegram to pay with Stars."); }); }
+function startPay(p) { showErr(""); api("/api/pay", { plan: p.key }).then(d => { if (d.error) { showErr(d.error); return; } pay(d); }); }
 function pay(d) {
   clear(); root.appendChild(el("h1", null, d.plan));
   var c = el("div", "card"); c.appendChild(el("div", "big", "Rs " + d.amount)); c.appendChild(el("div", "mono", d.upi_id));

@@ -1,7 +1,7 @@
 // src/media.js - Filename Parser, TMDb/OMDb & Channel Auto-Poster
 import {
   tg, esc, ensureExtraTables, getChannels, getSetting, saveFile,
-  formatSize, makeDeepLink, shortenUrl
+  formatSize, makeDeepLink, shortlinkReady, shortenUrlDetailed, alertOwner
 } from "./core.js";
 import { resolveTargetChannels } from "./testmode.js";
 
@@ -40,7 +40,7 @@ function makeTitle(post, name) {
 
 async function isTrustedSender(env, post) {
   if (post.sender_chat && post.sender_chat.id === post.chat.id) return true;
-  if (!post.from) return false;
+  if (!post.from) return Boolean(post.chat && post.chat.type === "channel" && !post.sender_chat);
   if (String(post.from.id) === String(env.OWNER_ID)) return true;
   const r = await tg(env, "getChatMember", { chat_id: post.chat.id, user_id: post.from.id });
   return r.ok && (r.result.status === "creator" || r.result.status === "administrator");
@@ -240,9 +240,51 @@ async function buildChannelPostView(env, meta, info, items, showMediaInfo, sampl
     if (items.length) lines.push(`📂 <b>Total Files:</b> ${items.length}`);
   }
 
+  const plotIdx = meta && meta.plot ? lines.length : -1;
   if (meta && meta.plot) lines.push(`\n📝 <i>${esc(meta.plot)}</i>`);
 
-  lines.push("", `⬇️ <b>Tap below to download directly in browser:</b>`);
+  let finalDl = null;
+  let shortDl = null;
+  if (batchId) {
+    const dLink = await makeDeepLink(env, `b${batchId}`);
+    if (dLink) {
+      if (await shortlinkReady(env)) {
+        const res = await shortenUrlDetailed(env, dLink);
+        shortDl = res.url;
+        if (!shortDl) {
+          await alertOwner(env, "shortlink_post", `Channel post shortlink failed: ${res.error || "unknown error"}`);
+        }
+      }
+      finalDl = shortDl || dLink;
+    }
+  }
+
+  lines.push(
+    "",
+    shortDl
+      ? `⬇️ <b>Tap below to download directly in browser:</b>`
+      : `⬇️ <b>Tap below to view all files & download:</b>`
+  );
+
+  // Keep caption within Telegram's 1024-char photo caption limit
+  const trimSurrogate = (s) => String(s || "").replace(/[\uD800-\uDBFF]$/, "");
+  let caption = lines.join("\n");
+  if (caption.length > 1024 && plotIdx >= 0) {
+    const over = caption.length - 1024;
+    const rawPlot = String(meta.plot);
+    const keepLen = Math.max(0, rawPlot.length - over - 24);
+    lines[plotIdx] = keepLen >= 20 ? `\n📝 <i>${esc(trimSurrogate(rawPlot.slice(0, keepLen).trim()))}…</i>` : "";
+    caption = lines.filter((l, i) => !(i === plotIdx && l === "")).join("\n");
+  }
+  if (caption.length > 1024) {
+    const plain = caption.replace(/<[^>]+>/g, "")
+      .replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
+    let cut = trimSurrogate(plain.slice(0, 1020));
+    while (cut.length > 0 && `${esc(cut)}…`.length > 1024) {
+      cut = trimSurrogate(cut.slice(0, -10));
+    }
+    caption = `${esc(cut)}…`;
+  }
 
   const buttons = [];
   const sampleChannelUrl = await getSetting(env, "sample_url");
@@ -250,24 +292,18 @@ async function buildChannelPostView(env, meta, info, items, showMediaInfo, sampl
     buttons.push([{ text: "🎬 Watch Sample Video", url: sampleChannelUrl }]);
   } else if (sampleRowId) {
     const sampleLink = await makeDeepLink(env, `f${sampleRowId}`);
-    buttons.push([{ text: "🎬 Watch Sample Video", url: sampleLink }]);
+    if (sampleLink) buttons.push([{ text: "🎬 Watch Sample Video", url: sampleLink }]);
   }
 
-  if (batchId) {
-    const dLink = await makeDeepLink(env, `b${batchId}`);
+  if (batchId && finalDl) {
     const countLabel = items.length > 1 ? ` (${items.length} Files)` : "";
-    
-    // AUTOMATICALLY SHORTEN SO CLICKING OPENS DIRECTLY IN BROWSER
-    const shortDl = await shortenUrl(env, dLink);
-    const finalDl = shortDl || dLink;
-
     buttons.push([{ text: `📥 Download Now${countLabel}`, url: finalDl }]);
   }
 
   const tutorialUrl = await getSetting(env, "tutorial_url");
   if (tutorialUrl) buttons.push([{ text: "❓ How to Download", url: tutorialUrl }]);
 
-  return { caption: lines.join("\n"), buttons };
+  return { caption, buttons };
 }
 
 async function upsertSeasonBatch(env, groupKey, quality, title, epEntry) {
@@ -317,18 +353,41 @@ export async function handleChannelPost(post, env) {
   if (!rowId) return;
 
   if (info.kind === "pdf") {
-    const targets = await getChannels(env, "pdfs");
-    if (!targets.length) return;
-    const targetChat = targets[0].chat_id;
+    const rawPdfTargets = await getChannels(env, "pdfs");
+    const { targets: pdfTargets } = await resolveTargetChannels(env, rawPdfTargets, getSetting);
+    if (!pdfTargets.length) return;
+    const targetChat = pdfTargets[0].chat_id;
     const cover = await getSetting(env, "cover_pdf");
     const link = await makeDeepLink(env, `f${rowId}`);
-    const caption = `📄 <b>${esc(title)}</b>\n📦 <b>Size:</b> ${formatSize(info.file.file_size)}`;
+    if (!link) return;
+
+    const sizeLine = `\n📦 <b>Size:</b> ${formatSize(info.file.file_size)}`;
+    let safeTitle = title;
+    let photoCaption = `📄 <b>${esc(safeTitle)}</b>${sizeLine}`;
+    while (photoCaption.length > 1024 && safeTitle.length > 0) {
+      const excess = photoCaption.length - 1024;
+      safeTitle = safeTitle
+        .slice(0, Math.max(0, safeTitle.length - Math.max(1, Math.ceil(excess / 2))))
+        .trimEnd()
+        .replace(/[\uD800-\uDBFF]$/, "");
+      photoCaption = safeTitle ? `📄 <b>${esc(safeTitle)}…</b>${sizeLine}` : `📄 <b>PDF</b>${sizeLine}`;
+    }
+    const fullCaption = `📄 <b>${esc(title)}</b>${sizeLine}`;
+    const textCaption = fullCaption.length <= 4096 ? fullCaption : photoCaption;
     const markup = { inline_keyboard: [[{ text: "📥 Download PDF", url: link }]] };
 
+    let sent = null;
     if (cover) {
-      await tg(env, "sendPhoto", { chat_id: targetChat, photo: cover, caption, parse_mode: "HTML", reply_markup: markup, protect_content: true });
-    } else {
-      await tg(env, "sendMessage", { chat_id: targetChat, text: caption, parse_mode: "HTML", reply_markup: markup, protect_content: true });
+      sent = await tg(env, "sendPhoto", {
+        chat_id: targetChat, photo: cover, caption: photoCaption,
+        parse_mode: "HTML", reply_markup: markup, protect_content: true,
+      });
+    }
+    if (!sent || !sent.ok) {
+      await tg(env, "sendMessage", {
+        chat_id: targetChat, text: textCaption,
+        parse_mode: "HTML", reply_markup: markup, protect_content: true,
+      });
     }
     return;
   }
