@@ -1,9 +1,10 @@
 import { describe, it, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
+import vm from "node:vm";
 import { DatabaseSync } from "node:sqlite";
 
-import worker from "../src/index.js";
+import worker, { shortenUrl as indexShortenUrl, shortenUrlDetailed as indexShortenUrlDetailed } from "../src/index.js";
 import {
   setAppOrigin,
   setSetting,
@@ -17,10 +18,13 @@ import {
   shortlinkReady,
   isVerifiedLast6Hours,
   isVerifiedForTarget,
+  sendVerifyLink,
   MIN_VERIFY_SECONDS,
 } from "../src/core.js";
 import { sendDailyDigest } from "../src/digest.js";
 import { tg, getChannels, makeDeepLink } from "../src/core.js";
+import { buildShortlinkMenu, sendSkipAds } from "../src/menus.js";
+import { VERIFY_HTML, APP_HTML } from "../src/webapp.js";
 
 function createTestDB() {
   const raw = new DatabaseSync(":memory:");
@@ -833,5 +837,259 @@ describe("autoposter shortener & core flows", () => {
     };
     const chkErr = await checkChannel(env, "-100777", "lectures");
     assert.match(chkErr.error, /Could not verify bot info/);
+  });
+
+  it("extracts JSON/curl keys, rejects empty ?api= URLs, guards sl:toggle/menu, non-https fallback, PDF caption/fallback, and webapp scripts", async () => {
+    // Re-exports from index.js remain intact
+    assert.equal(typeof indexShortenUrl, "function");
+    assert.equal(typeof indexShortenUrlDetailed, "function");
+
+    // 1. JSON & curl POST key extraction + empty parameter rejection
+    assert.equal(
+      normalizeShortlinkKey(`curl -X POST https://linkmorph.in/api/v1/quick-shorten -H "Content-Type: application/json" -d '{"api_key":"lm_api_post_123","url":"https://example.com"}'`),
+      "lm_api_post_123"
+    );
+    assert.equal(
+      normalizeShortlinkKey(`curl -X POST https://linkmorph.in/api/v1/quick-shorten -d "{\\"api_key\\":\\"lm_api_win_45\\",\\"url\\":\\"https://example.com\\"}"`),
+      "lm_api_win_45"
+    );
+    assert.equal(
+      normalizeShortlinkKey(`{"api_key": "lm_api_json_789", "url": "https://example.com"}`),
+      "lm_api_json_789"
+    );
+    assert.equal(
+      normalizeShortlinkKey(`curl -d "api_key=lm_form_11&url=https://example.com"`),
+      "lm_form_11"
+    );
+    assert.equal(normalizeShortlinkKey(`api_key="lm_quoted_22"`), "lm_quoted_22");
+    assert.equal(normalizeShortlinkKey(`"api_key": "lm_api_pair_33"`), "lm_api_pair_33");
+    assert.equal(normalizeShortlinkKey("https://linkmorph.in/api?api=&url=https://example.com"), "");
+    assert.equal(normalizeShortlinkKey("https://linkmorph.in/api?api_key=&url=https://example.com"), "");
+    assert.equal(normalizeShortlinkKey("https://linkmorph.in/api"), "");
+    assert.equal(normalizeShortlinkKey(`curl -X POST https://linkmorph.in/api/v1/quick-shorten -d '{"api_key":"","url":"https://example.com"}'`), "");
+    assert.equal(normalizeShortlinkKey("api=&url=https://example.com"), "");
+
+    // handleSettingInput rejects empty-key template URL without saving it, then accepts POST curl
+    await setSetting(env, "shortlink_domain", "linkmorph.in");
+    await worker.fetch(new Request("https://bot.example.workers.dev/", {
+      method: "POST",
+      body: JSON.stringify({
+        callback_query: {
+          id: "cq_key_empty",
+          from: { id: 999000, first_name: "Owner" },
+          message: { chat: { id: 999000, type: "private" }, message_id: 700 },
+          data: "sl:key",
+        },
+      }),
+    }), env);
+    await worker.fetch(new Request("https://bot.example.workers.dev/", {
+      method: "POST",
+      body: JSON.stringify({
+        message: {
+          message_id: 701,
+          chat: { id: 999000, type: "private" },
+          from: { id: 999000, first_name: "Owner" },
+          text: "https://linkmorph.in/api?api=&url=https://example.com",
+        },
+      }),
+    }), env);
+    assert.equal(await getSetting(env, "shortlink_key"), null);
+    assert.match(tgCalls.filter((c) => c.method === "sendMessage").pop().body.text, /Invalid API key/);
+
+    fetchHandler = async (url, init) => {
+      if (url.includes("/api/v1/quick-shorten") && init.method === "POST") {
+        const b = JSON.parse(init.body);
+        assert.equal(b.api_key, "lm_api_curl_post_ok");
+        return Response.json({ status: "success", short_url: "https://linkmorph.in/postok" });
+      }
+      return new Response("404", { status: 404 });
+    };
+    await worker.fetch(new Request("https://bot.example.workers.dev/", {
+      method: "POST",
+      body: JSON.stringify({
+        message: {
+          message_id: 702,
+          chat: { id: 999000, type: "private" },
+          from: { id: 999000, first_name: "Owner" },
+          text: `curl -X POST https://linkmorph.in/api/v1/quick-shorten -d '{"api_key":"lm_api_curl_post_ok","url":"https://example.com"}'`,
+        },
+      }),
+    }), env);
+    assert.equal(await getSetting(env, "shortlink_key"), "lm_api_curl_post_ok");
+    assert.equal(await getSetting(env, "shortlink_enabled"), "1");
+
+    // 2. parseShortUrl must NOT treat error response { code: "UNAUTHORIZED", message: "..." } as a slug
+    await setSetting(env, "shortlink_domain", "shortxlinks.in");
+    await setSetting(env, "shortlink_key", "sx_test_key");
+    fetchHandler = async () => Response.json({ code: "UNAUTHORIZED", message: "Bad API key" }, { status: 401 });
+    const errCodeRes = await shortenUrlDetailed(env, "https://t.me/MyTestAutoBot?start=b1");
+    assert.equal(errCodeRes.url, null);
+    assert.equal(errCodeRes.error, "Bad API key");
+
+    // 3. sl:toggle refuses to enable if saved shortlink_key is masked / non-ASCII, and buildShortlinkMenu doesn't show ✅ ON
+    await setSetting(env, "shortlink_enabled", "0");
+    await setSetting(env, "shortlink_key", "lm_api_••••_bad");
+    await worker.fetch(new Request("https://bot.example.workers.dev/", {
+      method: "POST",
+      body: JSON.stringify({
+        callback_query: {
+          id: "cq_toggle_masked",
+          from: { id: 999000, first_name: "Owner" },
+          message: { chat: { id: 999000, type: "private" }, message_id: 710 },
+          data: "sl:toggle",
+        },
+      }),
+    }), env);
+    assert.equal(await getSetting(env, "shortlink_enabled"), "0");
+    const maskedToggleEdit = tgCalls.filter((c) => c.method === "editMessageText").pop();
+    assert.match(maskedToggleEdit.body.text, /masked/i);
+
+    await setSetting(env, "shortlink_enabled", "1");
+    const badMenu = await buildShortlinkMenu(env);
+    assert.doesNotMatch(badMenu.text, /✅ ON/);
+    assert.match(badMenu.text, /Invalid\/Masked/);
+
+    // 4. makeDeepLink, sendVerifyLink, and sendSkipAds fall back to persisted https app_origin even if APP_ORIGIN is non-https
+    await setSetting(env, "app_origin", "https://persisted.example.workers.dev");
+    setAppOrigin("http://127.0.0.1:8787");
+    const deep = await makeDeepLink(env, "b99");
+    assert.equal(deep, "https://persisted.example.workers.dev/get/b99");
+
+    await sendVerifyLink(env, 555333, 555333, 1, "Fallback Test");
+    const vMsg = tgCalls.filter((c) => c.method === "sendMessage" && c.body.chat_id === 555333).pop();
+    assert.match(vMsg.body.reply_markup.inline_keyboard[0][0].web_app.url, /^https:\/\/persisted\.example\.workers\.dev\/verify\?t=/);
+
+    await sendSkipAds(env, 555333, 555333);
+    const sMsg = tgCalls.filter((c) => c.method === "sendMessage" && c.body.chat_id === 555333).pop();
+    assert.equal(sMsg.body.reply_markup.inline_keyboard[0][0].web_app.url, "https://persisted.example.workers.dev/app");
+
+    // 5. PDF channel post guards 1024-char photo caption and falls back to sendMessage if sendPhoto fails
+    await addChannel(env, "source", "-1008001", "SrcPDF", null);
+    await addChannel(env, "pdfs", "-1008002", "DstPDF", null);
+    await setSetting(env, "cover_pdf", "bad_cover_file_id");
+    await setSetting(env, "shortlink_enabled", "0");
+
+    const realTgFetch3 = globalThis.fetch;
+    globalThis.fetch = async (input, init = {}) => {
+      const url = typeof input === "string" ? input : input.url;
+      if (url.endsWith("/sendPhoto")) {
+        const body = JSON.parse(init.body);
+        tgCalls.push({ method: "sendPhoto", body });
+        assert.ok(body.caption.length <= 1024, `PDF caption ${body.caption.length} exceeded 1024`);
+        return Response.json({ ok: false, error_code: 400, description: "Bad Request: wrong file identifier" });
+      }
+      return realTgFetch3(input, init);
+    };
+    await worker.fetch(new Request("https://bot.example.workers.dev/", {
+      method: "POST",
+      body: JSON.stringify({
+        channel_post: {
+          message_id: 800,
+          chat: { id: -1008001, type: "channel" },
+          sender_chat: { id: -1008001, type: "channel" },
+          document: {
+            file_id: "pdf_fid_1",
+            file_unique_id: "pdf_uq_1",
+            file_name: "notes.pdf",
+            mime_type: "application/pdf",
+            file_size: 4096000,
+          },
+          caption: "A & B ".repeat(220),
+        },
+      }),
+    }), env);
+    globalThis.fetch = realTgFetch3;
+
+    const pdfPhotoAttempt = tgCalls.find((c) => c.method === "sendPhoto" && String(c.body.chat_id) === "-1008002");
+    assert.ok(pdfPhotoAttempt);
+    assert.ok(pdfPhotoAttempt.body.caption.length <= 1024);
+    const pdfFallbackMsg = tgCalls.find((c) => c.method === "sendMessage" && String(c.body.chat_id) === "-1008002");
+    assert.ok(pdfFallbackMsg);
+    assert.match(pdfFallbackMsg.body.reply_markup.inline_keyboard[0][0].url, /\/get\/f\d+$/);
+
+    // 6. WebApp inline scripts compile cleanly and behave properly at runtime (openTelegramLink + APP_HTML error UI)
+    const verifyScript = VERIFY_HTML.match(/<script>([\s\S]*?)<\/script>/g).pop().replace(/^<script>|<\/script>$/g, "");
+    const appScript = APP_HTML.match(/<script>([\s\S]*?)<\/script>/g).pop().replace(/^<script>|<\/script>$/g, "");
+    new vm.Script(verifyScript);
+    new vm.Script(appScript);
+
+    // Execute VERIFY_HTML script in sandbox with https://t.me/ URL
+    const verifyNodes = { title: { textContent: "" }, desc: { textContent: "" }, go: { style: {}, disabled: false }, err: { textContent: "" } };
+    let openedTgUrl = null;
+    let openedExtUrl = null;
+    vm.runInNewContext(verifyScript, {
+      document: { getElementById: (id) => verifyNodes[id] },
+      location: { search: "?t=tok123", href: "" },
+      URLSearchParams,
+      setTimeout: () => {},
+      fetch: async () => ({ json: async () => ({ url: "https://t.me/MyTestAutoBot?start=v_tok123" }) }),
+      window: {
+        open: (u) => { openedExtUrl = u; },
+        Telegram: {
+          WebApp: {
+            initData: "user=1",
+            ready() {},
+            expand() {},
+            close() {},
+            openTelegramLink: (u) => { openedTgUrl = u; },
+            openLink: (u) => { openedExtUrl = u; },
+          },
+        },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    verifyNodes.go.onclick();
+    assert.equal(openedTgUrl, "https://t.me/MyTestAutoBot?start=v_tok123");
+    assert.equal(openedExtUrl, null);
+
+    // Execute APP_HTML script in sandbox and verify startPay / startStars surface d.error
+    const appElements = [];
+    const makeEl = (tag) => {
+      const node = {
+        tagName: tag, className: "", id: "", textContent: "", children: [],
+        appendChild(c) { this.children.push(c); return c; },
+        removeChild(c) { this.children = this.children.filter((x) => x !== c); },
+        get firstChild() { return this.children[0] || null; },
+      };
+      appElements.push(node);
+      return node;
+    };
+    const appRoot = makeEl("div");
+    appRoot.id = "root";
+    const appCtx = {
+      document: {
+        getElementById: (id) => (id === "root" ? appRoot : appElements.find((e) => e.id === id) || null),
+        createElement: makeEl,
+      },
+      window: {
+        Telegram: { WebApp: { initData: "user=1", ready() {}, expand() {}, openInvoice() {} } },
+      },
+      fetch: async (path) => {
+        if (path === "/api/me") {
+          return {
+            json: async () => ({
+              premium_until: null,
+              upi_ready: true,
+              stars_ready: true,
+              plans: [{ key: "week", name: "1 Week", price: 20, stars: 12 }],
+            }),
+          };
+        }
+        return { json: async () => ({ error: "Payment gateway limit reached" }) };
+      },
+    };
+    vm.runInNewContext(appScript, appCtx);
+    await new Promise((r) => setTimeout(r, 10));
+    const planBtn = appRoot.children.find((c) => c.tagName === "button");
+    planBtn.onclick();
+    const payUpiBtn = appRoot.children.find((c) => c.tagName === "button" && c.textContent.includes("Pay with UPI"));
+    payUpiBtn.onclick();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(appCtx.document.getElementById("app-err").textContent, "Payment gateway limit reached");
+
+    const payStarsBtn = appRoot.children.find((c) => c.tagName === "button" && c.textContent.includes("Pay with Stars"));
+    payStarsBtn.onclick();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(appCtx.document.getElementById("app-err").textContent, "Payment gateway limit reached");
   });
 });

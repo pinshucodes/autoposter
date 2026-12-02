@@ -1,8 +1,8 @@
 import {
-  tg, esc, ROLES, PLANS, APP_ORIGIN, getChannels, addChannel, getSetting, setSetting,
-  setState, clearState, formatDelay, shortenUrl, shortenUrlDetailed,
+  tg, esc, ROLES, PLANS, getChannels, getSetting, setSetting,
+  setState, clearState, formatDelay, shortlinkReady, shortenUrlDetailed,
   normalizeShortlinkDomain, normalizeShortlinkKey, getStarPrices, starsEnabled,
-  getSubExpiry, fmtDate, dayString, alertOwner, makeDeepLink
+  getSubExpiry, fmtDate, dayString, alertOwner, makeDeepLink, getHttpsOrigin
 } from "./core.js";
 import { checkAndRunScheduledDigest } from "./digest.js";
 
@@ -169,13 +169,20 @@ export async function buildMetaMenu(env, note) {
 
 export async function buildShortlinkMenu(env, note) {
   const on = (await getSetting(env, "shortlink_enabled")) === "1";
+  const ready = await shortlinkReady(env);
   const domain = await getSetting(env, "shortlink_domain");
   const key = await getSetting(env, "shortlink_key");
   const tut = await getSetting(env, "tutorial_url");
   const vpassOn = (await getSetting(env, "vpass_enabled")) !== "0";
 
+  const statusText = !on
+    ? "❌ OFF"
+    : ready
+      ? "✅ ON (Anti-Copy Mini App Shield Active)"
+      : "⚠️ ON (Invalid/Masked Domain or API Key — Inactive)";
+
   let text = "🔗 <b>Shortlink & Tutorial Settings</b>\n\n" +
-    `Status: ${on ? "✅ ON (Anti-Copy Mini App Shield Active)" : "❌ OFF"}\n` +
+    `Status: ${statusText}\n` +
     `⏱️ 6-Hour Verify Pass: ${vpassOn ? "🟢 <b>ON (Verify once for all movies)</b>" : "🔴 <b>OFF (Verify every movie)</b>"}\n` +
     `Domain: ${domain ? esc(domain) : "<i>not set</i>"}\n` +
     `API Key: ${key ? "<code>" + esc(key.slice(0, 6)) + "••••••</code>" : "<i>not set</i>"}\n` +
@@ -226,8 +233,7 @@ export async function buildPayMenu(env, note) {
 }
 
 export async function sendSkipAds(env, chatId, userId) {
-  const rawOrigin = (APP_ORIGIN && APP_ORIGIN.startsWith("https://")) ? APP_ORIGIN : await getSetting(env, "app_origin");
-  const origin = rawOrigin && rawOrigin.startsWith("https://") ? rawOrigin : null;
+  const origin = await getHttpsOrigin(env);
   if (!origin) {
     await tg(env, "sendMessage", { chat_id: chatId, text: "Premium isn't available yet. Please try again later." });
     return;

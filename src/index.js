@@ -6,9 +6,9 @@ import {
   setState, getState, clearState, getFileRow, getBatchRow, getBotUsername,
   makeDeepLink, isRateLimited, recordUser, activateSubscription, fmtDate,
   dayString, sendFileToUser, sendBatchMenuToUser, deliverFile, deliverBatch,
-  getMissingChannels, starsEnabled, formatDelay, shortenUrl, shortenUrlDetailed,
+  getMissingChannels, starsEnabled, formatDelay, shortenUrlDetailed,
   normalizeShortlinkDomain, normalizeShortlinkKey,
-  isVerifiedLast6Hours, isVerifiedForTarget
+  isVerifiedForTarget
 } from "./core.js";
 export { shortenUrl, shortenUrlDetailed } from "./core.js";
 import { handleChannelPost } from "./media.js";
@@ -624,6 +624,8 @@ async function handleButton(query, env) {
         const k = normalizeShortlinkKey(await getSetting(env, "shortlink_key"));
         if (!d || !k) {
           note = "⚠️ Set Domain & API Key first.";
+        } else if (/•/.test(k) || /[^\x21-\x7E]/.test(k)) {
+          note = "⚠️ Saved API key looks masked or contains invalid characters. Please set a valid unmasked API key first.";
         } else {
           await setSetting(env, "shortlink_enabled", "1");
           const test = await shortenUrlDetailed(env, "https://t.me/telegram");

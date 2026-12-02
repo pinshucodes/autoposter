@@ -276,7 +276,13 @@ async function buildChannelPostView(env, meta, info, items, showMediaInfo, sampl
     caption = lines.filter((l, i) => !(i === plotIdx && l === "")).join("\n");
   }
   if (caption.length > 1024) {
-    caption = esc(caption.replace(/<[^>]+>/g, "").slice(0, 1020)) + "…";
+    const plain = caption.replace(/<[^>]+>/g, "")
+      .replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
+    let cut = plain.slice(0, 1020);
+    while (cut.length > 0 && `${esc(cut)}…`.length > 1024) {
+      cut = cut.slice(0, -10);
+    }
+    caption = `${esc(cut)}…`;
   }
 
   const buttons = [];
@@ -353,13 +359,31 @@ export async function handleChannelPost(post, env) {
     const cover = await getSetting(env, "cover_pdf");
     const link = await makeDeepLink(env, `f${rowId}`);
     if (!link) return;
-    const caption = `📄 <b>${esc(title)}</b>\n📦 <b>Size:</b> ${formatSize(info.file.file_size)}`;
+
+    const sizeLine = `\n📦 <b>Size:</b> ${formatSize(info.file.file_size)}`;
+    let safeTitle = title;
+    let photoCaption = `📄 <b>${esc(safeTitle)}</b>${sizeLine}`;
+    while (photoCaption.length > 1024 && safeTitle.length > 0) {
+      const excess = photoCaption.length - 1024;
+      safeTitle = safeTitle.slice(0, Math.max(0, safeTitle.length - Math.max(1, Math.ceil(excess / 2)))).trimEnd();
+      photoCaption = safeTitle ? `📄 <b>${esc(safeTitle)}…</b>${sizeLine}` : `📄 <b>PDF</b>${sizeLine}`;
+    }
+    const fullCaption = `📄 <b>${esc(title)}</b>${sizeLine}`;
+    const textCaption = fullCaption.length <= 4096 ? fullCaption : photoCaption;
     const markup = { inline_keyboard: [[{ text: "📥 Download PDF", url: link }]] };
 
+    let sent = null;
     if (cover) {
-      await tg(env, "sendPhoto", { chat_id: targetChat, photo: cover, caption, parse_mode: "HTML", reply_markup: markup, protect_content: true });
-    } else {
-      await tg(env, "sendMessage", { chat_id: targetChat, text: caption, parse_mode: "HTML", reply_markup: markup, protect_content: true });
+      sent = await tg(env, "sendPhoto", {
+        chat_id: targetChat, photo: cover, caption: photoCaption,
+        parse_mode: "HTML", reply_markup: markup, protect_content: true,
+      });
+    }
+    if (!sent || !sent.ok) {
+      await tg(env, "sendMessage", {
+        chat_id: targetChat, text: textCaption,
+        parse_mode: "HTML", reply_markup: markup, protect_content: true,
+      });
     }
     return;
   }
